@@ -105,9 +105,9 @@ fn randU64() u64 {
     return prng.random().next();
 }
 
-fn randomId(allocator: std.mem.Allocator, len: usize) ![]const u8 {
+fn randomId(al: std.mem.Allocator, len: usize) ![]const u8 {
     const chars = "abcdefghijklmnopqrstuvwxyz0123456789";
-    const buf = try allocator.alloc(u8, len + 1);
+    const id_buf = try al.alloc(u8, len + 1);
     var i: usize = 0;
     while (i < len) : (i += 1) {
         buf[i] = chars[randU64() % chars.len];
