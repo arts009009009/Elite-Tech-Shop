@@ -6,7 +6,7 @@ import { addToCart as serverAddToCart, removeFromCart as serverRemoveFromCart, u
 
 export type Product = { id: number; title: string; price: number; currency: string; category?: string; description?: string; image?: string };
 export type CartItem = Product & { quantity: number };
-export type Order = { id: string; items: CartItem[]; total: number; currency: string; date: string; user: string; status?: string; discountCode?: string };
+export type Order = { id: string; items: CartItem[]; total: number; currency: string; date: string; user: string; status?: string; discountCode?: string; statusHistory?: { status: string; at: string }[]; pointsRedeemed?: number; pointsEarned?: number };
 
 export type PlaceOrderResult = { success: boolean; order?: Order; error?: string };
 
@@ -27,6 +27,9 @@ type BackendOrder = {
   username?: string;
   status?: string;
   discount_code?: string;
+  status_history?: Array<{ status?: string; at?: string }>;
+  points_redeemed?: number;
+  points_earned?: number;
 };
 
 function normalizeCartItem(item: NonNullable<BackendOrder["items"]>[number]): CartItem | null {
@@ -64,6 +67,13 @@ export function normalizeOrder(raw: unknown): Order | null {
     user: typeof o.username === "string" ? o.username : "",
     status: typeof o.status === "string" ? o.status : undefined,
     discountCode: typeof o.discount_code === "string" ? o.discount_code : undefined,
+    statusHistory: Array.isArray(o.status_history)
+      ? o.status_history
+          .filter((e) => e && typeof e.status === "string")
+          .map((e) => ({ status: e.status as string, at: typeof e.at === "string" ? e.at : "" }))
+      : undefined,
+    pointsRedeemed: Number.isFinite(o.points_redeemed) ? o.points_redeemed : undefined,
+    pointsEarned: Number.isFinite(o.points_earned) ? o.points_earned : undefined,
   };
 }
 
@@ -78,7 +88,7 @@ type CartContextType = {
   discountCode: string | null;
   removeDiscount: () => void;
   orders: Order[];
-  placeOrder: (username: string, discountCode?: string) => Promise<PlaceOrderResult>;
+  placeOrder: (username: string | null, discountCode?: string, pointsToRedeem?: number) => Promise<PlaceOrderResult>;
   loadOrdersForUser: (username: string | null) => void;
   clearAllOrders: () => void;
   removeOrder: (orderId: string) => void;
@@ -193,8 +203,8 @@ export function CartProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const placeOrder = useCallback(async (username: string, orderDiscountCode?: string): Promise<PlaceOrderResult> => {
-    if (!username || cart.length === 0) {
+  const placeOrder = useCallback(async (username: string | null, orderDiscountCode?: string, pointsToRedeem?: number): Promise<PlaceOrderResult> => {
+    if (cart.length === 0) {
       return { success: false, error: "Your cart is empty." };
     }
     try {
@@ -216,6 +226,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
           items,
           total: +total.toFixed(2),
           ...(orderDiscountCode ? { discount_code: orderDiscountCode } : {}),
+          ...(pointsToRedeem && pointsToRedeem > 0 ? { points_to_redeem: Math.trunc(pointsToRedeem) } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));

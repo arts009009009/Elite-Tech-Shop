@@ -123,6 +123,14 @@ const nextConfig: NextConfig = {
         destination: "http://localhost:3003/api/reviews",
       },
       {
+        source: "/api/questions/:path*",
+        destination: "http://localhost:3003/api/questions/:path*",
+      },
+      {
+        source: "/api/questions",
+        destination: "http://localhost:3003/api/questions",
+      },
+      {
         source: "/api/rewards/redeem",
         destination: "http://localhost:3003/api/rewards/redeem",
       },

@@ -19,7 +19,12 @@ const statuses = [
 ];
 
 type OrderItem = { id: number; title: string; price: number; currency: string; quantity: number };
-type Order = { id: string; items: OrderItem[]; total: number; currency: string; date: string; user: string; status?: string };
+type StatusEvent = { status: string; at: string };
+type Order = { id: string; items: OrderItem[]; total: number; currency: string; date: string; user: string; status?: string; statusHistory?: StatusEvent[]; pointsRedeemed?: number; pointsEarned?: number };
+
+// Canonical pipeline used to draw the tracking timeline; events outside it
+// (cancelled, payment_failed) are rendered as terminal outliers.
+const TRACKING_PIPELINE = ["processing", "paid", "shipped", "in transit", "delivered"];
 
 const STATUS_STYLES: Record<string, { label: string; color: string }> = {
   pending: { label: "Pending", color: "#ffd700" },
@@ -59,10 +64,73 @@ function formatDate(value: string): string {
   return date.toLocaleDateString();
 }
 
+function formatTimestamp(value: string): string {
+  const date = new Date(value);
+  if (!value || Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString();
+}
+
+// Visual tracking timeline: renders the canonical pipeline up to (and
+// including) the current status, plus any out-of-pipeline events the server
+// recorded (cancelled / payment_failed). Falls back to the raw history when
+// the status doesn't map onto the pipeline.
+function OrderTimeline({ order }: { order: Order }) {
+  const history = Array.isArray(order.statusHistory) ? order.statusHistory : [];
+  const statusKey = order.status?.toLowerCase() ?? "";
+  const reached = TRACKING_PIPELINE.indexOf(statusKey);
+  const seen = new Set<string>();
+
+  const events: { label: string; at: string; state: "done" | "current" }[] = [];
+  if (reached >= 0) {
+    for (let i = 0; i <= reached; i++) {
+      const step = TRACKING_PIPELINE[i];
+      const event = [...history].reverse().find((e) => e.status.toLowerCase() === step);
+      events.push({
+        label: STATUS_STYLES[step]?.label ?? step,
+        at: event?.at ?? "",
+        state: i === reached ? "current" : "done",
+      });
+      seen.add(step);
+    }
+  }
+  for (const event of history) {
+    const key = event.status.toLowerCase();
+    if (!seen.has(key)) {
+      seen.add(key);
+      events.push({ label: STATUS_STYLES[key]?.label ?? event.status, at: event.at, state: "current" });
+    }
+  }
+  if (events.length === 0) {
+    return <p className="text-xs opacity-50">No tracking history for this order.</p>;
+  }
+
+  return (
+    <ol style={{ listStyle: "none", margin: "8px 0 0", padding: 0 }}>
+      {events.map((event, idx) => (
+        <li key={`${event.label}-${idx}`} style={{ display: "flex", gap: 10, padding: "4px 0", alignItems: "baseline" }}>
+          <span
+            aria-hidden
+            style={{
+              width: 8, height: 8, borderRadius: "50%", flexShrink: 0, transform: "translateY(-1px)",
+              background: event.state === "current" ? "var(--accent, #00d4ff)" : "var(--neon-green, #00ff41)",
+              boxShadow: event.state === "current" ? "0 0 8px var(--accent, #00d4ff)" : "none",
+            }}
+          />
+          <span className="text-sm" style={{ fontWeight: event.state === "current" ? 700 : 400 }}>
+            {event.label}
+          </span>
+          {event.at && <span className="text-xs opacity-50">{formatTimestamp(event.at)}</span>}
+        </li>
+      ))}
+    </ol>
+  );
+}
+
 function OrderCard({ order }: { order: Order }) {
   const totalLabel = formatCurrency(order.total, order.currency);
   const status = getStatusInfo(order);
   const [showReview, setShowReview] = useState(false);
+  const [showTracking, setShowTracking] = useState(false);
 
   return (
     <div>
@@ -95,11 +163,26 @@ function OrderCard({ order }: { order: Order }) {
           <p className="font-bold">Total: {totalLabel}</p>
           <div className="flex gap-2">
             <OrderPDF order={order} />
+            <button className="btn btn-xs btn-outline-brand" onClick={() => setShowTracking(!showTracking)}>
+              {showTracking ? "Hide tracking" : "Track order"}
+            </button>
             <button className="btn btn-xs btn-outline-brand" onClick={() => setShowReview(!showReview)}>
               {showReview ? "Cancel" : "Review"}
             </button>
           </div>
         </div>
+        {showTracking && (
+          <div className="mt-3" style={{ borderTop: "1px solid var(--border, #e5e4e7)", paddingTop: 8 }}>
+            <p className="text-xs font-bold uppercase tracking-wide opacity-60 mb-1">Tracking</p>
+            <OrderTimeline order={order} />
+            {(order.pointsRedeemed ?? 0) > 0 && (
+              <p className="text-xs opacity-60" style={{ marginTop: 6 }}>
+                Loyalty points redeemed: {order.pointsRedeemed}
+                {typeof order.pointsEarned === "number" ? ` · Earned: ${order.pointsEarned}` : ""}
+              </p>
+            )}
+          </div>
+        )}
         {showReview && order.items.length > 0 && (
           <div className="mt-3">
             <ReviewForm productId={order.items[0].id} author={order.user} onSubmitted={() => setShowReview(false)} />

@@ -12,6 +12,7 @@ import VoiceSearch from "@/components/VoiceSearch";
 import { FlashSaleBanner } from "@/components/FlashSaleTimer";
 import { apiFetch } from "@/lib/api-fetch";
 import Recommendations from "@/components/Recommendations";
+import RecentlyViewedWidget from "@/components/RecentlyViewed";
 
 type Lang = "en" | "ar" | "ru" | "fr" | "es" | "de" | "zh" | "ja" | "pt" | "hi";
 type Product = {
@@ -300,6 +301,8 @@ export default function Home() {
           )}
 
           <Recommendations />
+
+          <RecentlyViewedWidget />
         </div>
       </div>
     </>

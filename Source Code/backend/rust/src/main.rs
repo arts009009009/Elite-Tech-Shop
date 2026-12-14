@@ -311,6 +311,84 @@ async fn get_product(Path(id): Path<u32>, Query(query): Query<ProductQuery>) -> 
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+// --- PRICE HISTORY ---
+
+const PRICE_HISTORY_DAYS: usize = 30;
+/// Maximum day-over-day price swing as a fraction of the current price.
+const PRICE_HISTORY_VOLATILITY: f64 = 0.08;
+
+#[derive(Debug, Serialize)]
+struct PricePoint {
+    date: String,
+    price: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct PriceHistoryResponse {
+    product_id: u32,
+    currency: String,
+    current: f64,
+    lowest_30d: f64,
+    points: Vec<PricePoint>,
+}
+
+/// Small deterministic LCG so the history is stable across requests and
+/// restarts: the same product always yields the same series.
+fn price_history_rng(seed: u32) -> impl FnMut() -> u32 {
+    let mut state = seed.wrapping_mul(2654435761).wrapping_add(0x9E3779B9) | 1;
+    move || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state
+    }
+}
+
+/// Builds a deterministic `PRICE_HISTORY_DAYS`-day price series ending at the
+/// product's current price. Prices stay within +/-`PRICE_HISTORY_VOLATILITY`
+/// of the current price and are rounded to cents.
+fn price_history_for(product: &RawProduct, today: chrono::NaiveDate) -> Vec<PricePoint> {
+    let current = product.en.price;
+    let mut rng = price_history_rng(product.id);
+    let mut points = Vec::with_capacity(PRICE_HISTORY_DAYS);
+    let mut day = today - chrono::Duration::days(PRICE_HISTORY_DAYS as i64 - 1);
+    for step in 0..PRICE_HISTORY_DAYS {
+        let price = if step + 1 == PRICE_HISTORY_DAYS {
+            current
+        } else {
+            // Map the raw 32-bit draw onto [-1.0, 1.0].
+            let draw = (rng() as f64 / u32::MAX as f64) * 2.0 - 1.0;
+            let jittered = current * (1.0 + draw * PRICE_HISTORY_VOLATILITY);
+            (jittered * 100.0).round() / 100.0
+        };
+        points.push(PricePoint {
+            date: day.format("%Y-%m-%d").to_string(),
+            price,
+        });
+        day += chrono::Duration::days(1);
+    }
+    points
+}
+
+#[tracing::instrument]
+async fn get_product_price_history(Path(id): Path<u32>) -> Result<Json<serde_json::Value>, StatusCode> {
+    let products = PRODUCTS.get().ok_or(StatusCode::INTERNAL_SERVER_ERROR)?;
+    let product = products.iter().find(|p| p.id == id).ok_or(StatusCode::NOT_FOUND)?;
+
+    let today = chrono::Utc::now().date_naive();
+    let points = price_history_for(product, today);
+    let lowest = points
+        .iter()
+        .map(|p| p.price)
+        .fold(f64::INFINITY, f64::min);
+
+    Ok(Json(serde_json::json!(PriceHistoryResponse {
+        product_id: id,
+        currency: product.en.currency.clone(),
+        current: product.en.price,
+        lowest_30d: lowest,
+        points,
+    })))
+}
+
 #[tracing::instrument]
 async fn list_categories() -> Json<serde_json::Value> {
     let products = PRODUCTS.get();
@@ -384,6 +462,7 @@ async fn main() {
         .route("/api/health", get(health))
         .route("/api/products", get(list_products))
         .route("/api/products/{id}", get(get_product))
+        .route("/api/products/{id}/price-history", get(get_product_price_history))
         .route("/api/categories", get(list_categories))
         .layer(cors);
 
@@ -512,6 +591,7 @@ mod tests {
             .route("/api/health", get(health))
             .route("/api/products", get(list_products))
             .route("/api/products/{id}", get(get_product))
+            .route("/api/products/{id}/price-history", get(get_product_price_history))
             .route("/api/categories", get(list_categories))
     }
 
@@ -718,5 +798,58 @@ mod tests {
         assert!(search_matches(None, &product, "لابتوب"));
         assert!(search_matches(None, &product, "ordinateur portable"));
         assert!(!search_matches(None, &product, "nope"));
+    }
+
+    // --- PRICE HISTORY TESTS ---
+
+    #[test]
+    fn test_price_history_is_deterministic_and_anchored() {
+        let product = test_product();
+        let today = chrono::NaiveDate::from_ymd_opt(2026, 12, 14).unwrap();
+        let a = price_history_for(&product, today);
+        let b = price_history_for(&product, today);
+        assert_eq!(a.len(), PRICE_HISTORY_DAYS);
+        assert_eq!(a.len(), b.len());
+        for (pa, pb) in a.iter().zip(b.iter()) {
+            assert_eq!(pa.date, pb.date);
+            assert!((pa.price - pb.price).abs() < f64::EPSILON);
+        }
+        // Last point is the current price.
+        assert_eq!(a.last().unwrap().price, 999.0);
+        // Every point stays within the volatility band and is cent-rounded.
+        for p in &a {
+            assert!(p.price >= 999.0 * (1.0 - PRICE_HISTORY_VOLATILITY) - 0.005);
+            assert!(p.price <= 999.0 * (1.0 + PRICE_HISTORY_VOLATILITY) + 0.005);
+            let cents = p.price * 100.0;
+            assert!((cents - cents.round()).abs() < 1e-6, "not cent-rounded: {}", p.price);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_price_history_endpoint() {
+        let json = get_json(app(), "/api/products/1/price-history").await;
+        assert_eq!(json["product_id"], 1);
+        assert_eq!(json["currency"], "USD");
+        assert_eq!(json["current"], 999.0);
+        let points = json["points"].as_array().unwrap();
+        assert_eq!(points.len(), PRICE_HISTORY_DAYS);
+        assert!(points[0]["date"].as_str().unwrap().contains('-'));
+        // lowest_30d is the minimum of the series.
+        let lowest = points
+            .iter()
+            .map(|p| p["price"].as_f64().unwrap())
+            .fold(f64::INFINITY, f64::min);
+        assert_eq!(json["lowest_30d"], serde_json::json!(lowest));
+    }
+
+    #[tokio::test]
+    async fn test_price_history_unknown_product_404() {
+        let app = app();
+        let req = Request::builder()
+            .uri("/api/products/999/price-history")
+            .body(Body::empty())
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
     }
 }

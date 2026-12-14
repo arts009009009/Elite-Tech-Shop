@@ -54,18 +54,42 @@ type CartItem struct {
 }
 
 type Order struct {
-	ID           string     `json:"id"`
-	Items        []CartItem `json:"items"`
-	Total        float64    `json:"total"`
-	Currency     string     `json:"currency"`
-	Status       string     `json:"status"`
-	PaymentID    string     `json:"payment_id,omitempty"`
-	DiscountCode string     `json:"discount_code,omitempty"`
-	CreatedAt    string     `json:"created_at"`
-	Username     string     `json:"username"`
+	ID             string        `json:"id"`
+	Items          []CartItem    `json:"items"`
+	Total          float64       `json:"total"`
+	Currency       string        `json:"currency"`
+	Status         string        `json:"status"`
+	PaymentID      string        `json:"payment_id,omitempty"`
+	DiscountCode   string        `json:"discount_code,omitempty"`
+	CreatedAt      string        `json:"created_at"`
+	Username       string        `json:"username"`
+	StatusHistory  []StatusEvent `json:"status_history,omitempty"`
+	PointsRedeemed int           `json:"points_redeemed,omitempty"`
+	PointsEarned   int           `json:"points_earned,omitempty"`
+}
+
+// StatusEvent is one entry in an order's tracking timeline.
+type StatusEvent struct {
+	Status string `json:"status"`
+	At     string `json:"at"`
 }
 
 var orderStatuses = []string{"pending", "processing", "paid", "shipped", "in transit", "delivered", "cancelled", "payment_failed"}
+
+// PointsPerCurrencyUnit is the loyalty redemption rate: 100 points = 1 unit
+// of order currency (USD) off the total.
+const PointsPerCurrencyUnit = 100
+
+type Question struct {
+	ID         int    `json:"id"`
+	ProductID  int    `json:"product_id"`
+	Username   string `json:"username"`
+	Question   string `json:"question"`
+	Answer     string `json:"answer,omitempty"`
+	AnsweredBy string `json:"answered_by,omitempty"`
+	CreatedAt  string `json:"created_at"`
+	AnsweredAt string `json:"answered_at,omitempty"`
+}
 
 type Review struct {
 	ID        int    `json:"id"`
@@ -104,34 +128,38 @@ type Session struct {
 }
 
 type Store struct {
-	mu           sync.RWMutex
-	Products     []Product               `json:"products"`
-	Carts        map[string][]CartItem   `json:"carts"`
-	Wishlists    map[string][]int        `json:"wishlists"`
-	Orders       []Order                 `json:"orders"`
-	Reviews      []Review                `json:"reviews"`
-	Rewards      map[string]*RewardData  `json:"rewards"`
-	Discounts    []DiscountCode          `json:"discounts"`
-	Users        []User                  `json:"users"`
-	Sessions     map[string]*Session     `json:"sessions"`
-	Profiles     map[string]*UserProfile `json:"profiles"`
-	NextReviewID int                     `json:"next_review_id"`
+	mu             sync.RWMutex
+	Products       []Product               `json:"products"`
+	Carts          map[string][]CartItem   `json:"carts"`
+	Wishlists      map[string][]int        `json:"wishlists"`
+	Orders         []Order                 `json:"orders"`
+	Reviews        []Review                `json:"reviews"`
+	Rewards        map[string]*RewardData  `json:"rewards"`
+	Discounts      []DiscountCode          `json:"discounts"`
+	Users          []User                  `json:"users"`
+	Sessions       map[string]*Session     `json:"sessions"`
+	Profiles       map[string]*UserProfile `json:"profiles"`
+	Questions      []Question              `json:"questions"`
+	NextReviewID   int                     `json:"next_review_id"`
+	NextQuestionID int                     `json:"next_question_id"`
 
 	// Index maps for O(1) lookups
-	UsersByUsername  map[string]int   // username -> index in Users
-	OrdersByUsername map[string][]int // username -> indices in Orders
-	ReviewsByProduct map[int][]int    // product_id -> indices in Reviews
+	UsersByUsername    map[string]int   // username -> index in Users
+	OrdersByUsername   map[string][]int // username -> indices in Orders
+	ReviewsByProduct   map[int][]int    // product_id -> indices in Reviews
+	QuestionsByProduct map[int][]int    // product_id -> indices in Questions
 }
 
 var store = &Store{
-	Carts:            make(map[string][]CartItem),
-	Wishlists:        make(map[string][]int),
-	Rewards:          make(map[string]*RewardData),
-	Sessions:         make(map[string]*Session),
-	Profiles:         make(map[string]*UserProfile),
-	UsersByUsername:  map[string]int{"admin": 0},
-	OrdersByUsername: make(map[string][]int),
-	ReviewsByProduct: make(map[int][]int),
+	Carts:              make(map[string][]CartItem),
+	Wishlists:          make(map[string][]int),
+	Rewards:            make(map[string]*RewardData),
+	Sessions:           make(map[string]*Session),
+	Profiles:           make(map[string]*UserProfile),
+	UsersByUsername:    map[string]int{"admin": 0},
+	OrdersByUsername:   make(map[string][]int),
+	ReviewsByProduct:   make(map[int][]int),
+	QuestionsByProduct: make(map[int][]int),
 	Users: []User{
 		{Username: "admin", Email: "admin@elite.shop", PasswordHash: hashPassword("admin"), Role: "admin"},
 	},
@@ -140,7 +168,8 @@ var store = &Store{
 		{Code: "ELITE20", Percent: 20, MaxUses: 50, ExpiresAt: "2026-12-31"},
 		{Code: "SAVE5", Percent: 5, MaxUses: 999, ExpiresAt: "2027-12-31"},
 	},
-	NextReviewID: 1,
+	NextReviewID:   1,
+	NextQuestionID: 1,
 }
 
 func init() {
@@ -239,14 +268,19 @@ func getSessionUsername(r *http.Request) string {
 }
 
 // getUsername returns the session username when present; otherwise it derives a
-// per-visitor guest identity from the X-Guest-Id header so that anonymous
-// visitors do not share cart/wishlist state.
+// per-visitor guest identity from the X-Guest-Id header or the guest_id cookie
+// (set by the Next.js server actions and forwarded by the browser on
+// same-host cross-port requests) so that anonymous visitors do not share
+// cart/wishlist/order state.
 func getUsername(r *http.Request) string {
 	if u := getSessionUsername(r); u != "" {
 		return u
 	}
 	if id := r.Header.Get("X-Guest-Id"); guestIDRe.MatchString(id) {
 		return "guest:" + id
+	}
+	if cookie, err := r.Cookie("guest_id"); err == nil && guestIDRe.MatchString(cookie.Value) {
+		return "guest:" + cookie.Value
 	}
 	return "guest"
 }
@@ -264,6 +298,61 @@ func rebuildOrderIndex() {
 	store.OrdersByUsername = make(map[string][]int)
 	for i, o := range store.Orders {
 		store.OrdersByUsername[o.Username] = append(store.OrdersByUsername[o.Username], i)
+	}
+}
+
+// mergeGuestData moves an anonymous visitor's cart, wishlist, orders and
+// reward points into a registered account at signup. Must be called with
+// store.mu held for writing.
+func mergeGuestData(username, guestKey string) {
+	if cart := store.Carts[guestKey]; len(cart) > 0 {
+		merged := store.Carts[username]
+		for _, gi := range cart {
+			found := false
+			for i := range merged {
+				if merged[i].ProductID == gi.ProductID {
+					merged[i].Quantity += gi.Quantity
+					found = true
+					break
+				}
+			}
+			if !found {
+				merged = append(merged, gi)
+			}
+		}
+		store.Carts[username] = merged
+		delete(store.Carts, guestKey)
+	}
+	if wl := store.Wishlists[guestKey]; len(wl) > 0 {
+		existing := store.Wishlists[username]
+		seen := make(map[int]bool, len(existing))
+		for _, id := range existing {
+			seen[id] = true
+		}
+		for _, id := range wl {
+			if !seen[id] {
+				existing = append(existing, id)
+			}
+		}
+		store.Wishlists[username] = existing
+		delete(store.Wishlists, guestKey)
+	}
+	if indices, ok := store.OrdersByUsername[guestKey]; ok {
+		for _, idx := range indices {
+			if idx < len(store.Orders) {
+				store.Orders[idx].Username = username
+			}
+		}
+		delete(store.OrdersByUsername, guestKey)
+		rebuildOrderIndex()
+	}
+	if guestReward := store.Rewards[guestKey]; guestReward != nil && (guestReward.Points > 0 || guestReward.Lifetime > 0) {
+		if store.Rewards[username] == nil {
+			store.Rewards[username] = &RewardData{Points: 0, Lifetime: 0, Redeemed: make(map[string]bool)}
+		}
+		store.Rewards[username].Points += guestReward.Points
+		store.Rewards[username].Lifetime += guestReward.Lifetime
+		delete(store.Rewards, guestKey)
 	}
 }
 
@@ -339,6 +428,12 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 
 	store.Wishlists[req.Username] = []int{}
 	store.Rewards[req.Username] = &RewardData{Points: 0, Lifetime: 0, Redeemed: make(map[string]bool)}
+	// Guest checkout merge: if the signup carries the browser's guest_id,
+	// fold the anonymous visitor's cart, wishlist, orders and reward points
+	// into the freshly created account.
+	if cookie, err := r.Cookie("guest_id"); err == nil && guestIDRe.MatchString(cookie.Value) {
+		mergeGuestData(req.Username, "guest:"+cookie.Value)
+	}
 	store.mu.Unlock()
 
 	http.SetCookie(w, &http.Cookie{
@@ -746,10 +841,17 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	getCors(w, r)
+	// Authenticated users order under their account; anonymous visitors may
+	// check out as guests when they carry a valid per-browser guest identity.
 	username := getSessionUsername(r)
+	isGuest := false
 	if username == "" {
-		errorResponse(w, "unauthorized", 401)
-		return
+		username = getUsername(r)
+		if username == "guest" {
+			errorResponse(w, "unauthorized", 401)
+			return
+		}
+		isGuest = true
 	}
 
 	switch r.Method {
@@ -772,9 +874,10 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 
 	case "POST":
 		var req struct {
-			Items        []CartItem `json:"items"`
-			Total        float64    `json:"total"`
-			DiscountCode string     `json:"discount_code"`
+			Items          []CartItem `json:"items"`
+			Total          float64    `json:"total"`
+			DiscountCode   string     `json:"discount_code"`
+			PointsToRedeem int        `json:"points_to_redeem"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			errorResponse(w, "invalid request", 400)
@@ -859,23 +962,51 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 			store.mu.RUnlock()
 		}
 
+		// Optional loyalty points redemption: 100 points = 1 currency unit.
+		// Guests have no rewards balance, so redemption is ignored for them.
+		pointsRedeemed := 0
+		pointsEarned := 0
+		if !isGuest && req.PointsToRedeem > 0 {
+			store.mu.RLock()
+			reward := store.Rewards[username]
+			balance := 0
+			if reward != nil {
+				balance = reward.Points
+			}
+			store.mu.RUnlock()
+			maxRedeemable := int(total * PointsPerCurrencyUnit)
+			pointsRedeemed = req.PointsToRedeem
+			if pointsRedeemed > maxRedeemable {
+				pointsRedeemed = maxRedeemable
+			}
+			if pointsRedeemed > balance {
+				errorResponse(w, "insufficient points", 400)
+				return
+			}
+			total = round2(total - float64(pointsRedeemed)/PointsPerCurrencyUnit)
+		}
+
 		orderID, err := generateOrderID()
 		if err != nil {
 			log.Printf("[ERROR] order id generation failed: %v", err)
 			errorResponse(w, "could not generate order id", 500)
 			return
 		}
+		now := time.Now().Format(time.RFC3339)
 		order := Order{
-			ID:           orderID,
-			Items:        items,
-			Total:        total,
-			Currency:     currency,
-			Status:       "processing",
-			DiscountCode: discountCode,
-			CreatedAt:    time.Now().Format(time.RFC3339),
-			Username:     username,
+			ID:             orderID,
+			Items:          items,
+			Total:          total,
+			Currency:       currency,
+			Status:         "processing",
+			DiscountCode:   discountCode,
+			CreatedAt:      now,
+			Username:       username,
+			StatusHistory:  []StatusEvent{{Status: "processing", At: now}},
+			PointsRedeemed: pointsRedeemed,
 		}
 		points := int(total)
+		pointsEarned = points
 
 		store.mu.Lock()
 		store.Orders = append(store.Orders, order)
@@ -884,13 +1015,16 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 		}
 		rebuildOrderIndex()
 		store.Carts[username] = []CartItem{}
-		if store.Rewards[username] == nil {
-			store.Rewards[username] = &RewardData{Points: 0, Lifetime: 0, Redeemed: make(map[string]bool)}
+		if !isGuest {
+			if store.Rewards[username] == nil {
+				store.Rewards[username] = &RewardData{Points: 0, Lifetime: 0, Redeemed: make(map[string]bool)}
+			}
+			store.Rewards[username].Points += points - pointsRedeemed
+			store.Rewards[username].Lifetime += points
 		}
-		store.Rewards[username].Points += points
-		store.Rewards[username].Lifetime += points
 		store.mu.Unlock()
 
+		order.PointsEarned = pointsEarned
 		jsonResponse(w, order, 201)
 
 	default:
@@ -966,6 +1100,10 @@ func handleOrderItem(w http.ResponseWriter, r *http.Request) {
 				if req.PaymentID != "" {
 					o.PaymentID = req.PaymentID
 				}
+				o.StatusHistory = append(o.StatusHistory, StatusEvent{
+					Status: req.Status,
+					At:     time.Now().Format(time.RFC3339),
+				})
 				cp := *o
 				found = &cp
 				break
@@ -1082,6 +1220,159 @@ func handleReviews(w http.ResponseWriter, r *http.Request) {
 	default:
 		errorResponse(w, "method not allowed", 405)
 	}
+}
+
+// --- QUESTION & ANSWER HANDLERS ---
+
+// maxQuestionLen bounds a customer question (rune-safe truncation happens on
+// the answer side only; questions are rejected outright when too long).
+const maxQuestionLen = 500
+
+func handleQuestions(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+
+	switch r.Method {
+	case "GET":
+		productID := r.URL.Query().Get("product_id")
+		store.mu.RLock()
+		var questions []Question
+		if productID != "" {
+			pid, err := strconv.Atoi(productID)
+			if err == nil {
+				if indices, ok := store.QuestionsByProduct[pid]; ok {
+					questions = make([]Question, 0, len(indices))
+					for _, idx := range indices {
+						if idx < len(store.Questions) {
+							questions = append(questions, store.Questions[idx])
+						}
+					}
+				}
+			}
+		} else {
+			questions = make([]Question, len(store.Questions))
+			copy(questions, store.Questions)
+		}
+		store.mu.RUnlock()
+		if questions == nil {
+			questions = []Question{}
+		}
+		jsonResponse(w, questions, 200)
+
+	case "POST":
+		username := getUsername(r)
+		if username == "guest" {
+			errorResponse(w, "unauthorized", 401)
+			return
+		}
+
+		var req struct {
+			ProductID int    `json:"product_id"`
+			Question  string `json:"question"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errorResponse(w, "invalid request", 400)
+			return
+		}
+		if req.ProductID <= 0 {
+			errorResponse(w, "invalid product id", 400)
+			return
+		}
+		req.Question = strings.TrimSpace(req.Question)
+		if req.Question == "" {
+			errorResponse(w, "question required", 400)
+			return
+		}
+		if utf8.RuneCountInString(req.Question) > maxQuestionLen {
+			errorResponse(w, "question too long", 400)
+			return
+		}
+
+		store.mu.Lock()
+		qIdx := len(store.Questions)
+		q := Question{
+			ID:        store.NextQuestionID,
+			ProductID: req.ProductID,
+			Username:  username,
+			Question:  req.Question,
+			CreatedAt: time.Now().Format(time.RFC3339),
+		}
+		store.Questions = append(store.Questions, q)
+		store.QuestionsByProduct[req.ProductID] = append(store.QuestionsByProduct[req.ProductID], qIdx)
+		store.NextQuestionID++
+		store.mu.Unlock()
+		jsonResponse(w, q, 201)
+
+	default:
+		errorResponse(w, "method not allowed", 405)
+	}
+}
+
+func handleQuestionItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	if r.Method != "PUT" {
+		errorResponse(w, "method not allowed", 405)
+		return
+	}
+	username := getSessionUsername(r)
+	if username == "" || !isAdminUser(username) {
+		errorResponse(w, "forbidden", 403)
+		return
+	}
+
+	parts := strings.Split(r.URL.Path, "/")
+	if len(parts) < 4 {
+		errorResponse(w, "bad path", 400)
+		return
+	}
+	questionID, err := strconv.Atoi(parts[3])
+	if err != nil {
+		errorResponse(w, "invalid question id", 400)
+		return
+	}
+
+	var req struct {
+		Answer string `json:"answer"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		errorResponse(w, "invalid request", 400)
+		return
+	}
+	req.Answer = strings.TrimSpace(req.Answer)
+	if req.Answer == "" {
+		errorResponse(w, "answer required", 400)
+		return
+	}
+	if utf8.RuneCountInString(req.Answer) > maxQuestionLen {
+		errorResponse(w, "answer too long", 400)
+		return
+	}
+
+	store.mu.Lock()
+	var found *Question
+	for i := range store.Questions {
+		if store.Questions[i].ID == questionID {
+			store.Questions[i].Answer = req.Answer
+			store.Questions[i].AnsweredBy = username
+			store.Questions[i].AnsweredAt = time.Now().Format(time.RFC3339)
+			cp := store.Questions[i]
+			found = &cp
+			break
+		}
+	}
+	store.mu.Unlock()
+	if found == nil {
+		errorResponse(w, "question not found", 404)
+		return
+	}
+	jsonResponse(w, found, 200)
 }
 
 // --- REWARDS HANDLERS ---
@@ -2227,6 +2518,10 @@ func main() {
 
 	// Reviews
 	mux.HandleFunc("/api/reviews", handleReviews)
+
+	// Questions & answers
+	mux.HandleFunc("/api/questions", handleQuestions)
+	mux.HandleFunc("/api/questions/", handleQuestionItem)
 
 	// Rewards
 	mux.HandleFunc("/api/rewards", handleRewards)

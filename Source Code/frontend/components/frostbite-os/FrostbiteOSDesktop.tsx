@@ -34,6 +34,7 @@ const APPS = [
   { id: "browser", name: "Browser", icon: "🌐", color: "#1a73e8", dock: true },
   { id: "sysmon", name: "System Monitor", icon: "🖥️", color: "#00e5ff", dock: false },
   { id: "frostcraft", name: "FrostCraft", icon: "⛏️", color: "#3d7a5f", dock: false },
+  { id: "sharecard", name: "Share Card", icon: "📸", color: "#a05a2c", dock: false },
 ];
 
 let winCounter = 0;

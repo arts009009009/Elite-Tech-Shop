@@ -9,6 +9,8 @@ import { formatCurrency } from "@/lib/utils";
 import Navbar from "@/components/Navbar";
 import RecommendationsWidget from "@/components/RecommendationsWidget";
 import RecentlyViewedWidget from "@/components/RecentlyViewed";
+import PriceHistoryChart from "@/components/PriceHistoryChart";
+import ProductQA from "@/components/ProductQA";
 import { trackView } from "@/components/RecentlyViewed";
 import productTranslations from "@/data/products.json";
 import uiStrings from "@/data/navbar-translate.json";
@@ -320,6 +322,16 @@ export default function ProductDetails() {
                 {uiStrings["SubmitReview"]?.[language as Lang] ?? "Submit"}
               </button>
             </div>
+          </div>
+
+          <div className="pd-section">
+            <h3 className="pd-section-title">Price History (30 days)</h3>
+            <PriceHistoryChart productId={product.id} />
+          </div>
+
+          <div className="pd-section">
+            <h3 className="pd-section-title">Questions &amp; Answers</h3>
+            <ProductQA productId={product.id} />
           </div>
 
           <div className="pd-section">

@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -39,6 +40,8 @@ func newTestMux() *http.ServeMux {
 	mux.HandleFunc("/api/orders", handleOrders)
 	mux.HandleFunc("/api/orders/", handleOrderItem)
 	mux.HandleFunc("/api/reviews", handleReviews)
+	mux.HandleFunc("/api/questions", handleQuestions)
+	mux.HandleFunc("/api/questions/", handleQuestionItem)
 	mux.HandleFunc("/api/rewards", handleRewards)
 	mux.HandleFunc("/api/rewards/redeem", handleRewardsRedeem)
 	mux.HandleFunc("/api/discounts", handleDiscountList)
@@ -1021,5 +1024,285 @@ func TestSendPasswordNotImplemented(t *testing.T) {
 	jsonBody(&resp, &body)
 	if body["error"] != "not implemented" {
 		t.Fatalf("expected 'not implemented', got %v", body["error"])
+	}
+}
+
+// --- NEW FEATURE TESTS ---
+
+// Guest checkout: an anonymous visitor with a valid guest identity can place
+// an order; without any identity the request must still be rejected (401).
+func TestGuestCheckout(t *testing.T) {
+	guestHeader := map[string]string{"X-Guest-Id": "0123456789abcdef-00000000-0000-4000-8000-000000000001"}
+	// strip to 8-64 hex/dash chars per guestIDRe
+	guestHeader = map[string]string{"X-Guest-Id": "00000000-0000-4000-8000-00000000000a"}
+	resp := doReqWithHeaders("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"product_id": 1, "quantity": 1, "price": 10.0, "name": "Widget", "currency": "USD"},
+		},
+	}, "", guestHeader)
+	if resp.status != 201 {
+		t.Fatalf("expected 201 for guest order, got %d: %s", resp.status, string(resp.body))
+	}
+	var order map[string]interface{}
+	jsonBody(&resp, &order)
+	if order["username"] != "guest:00000000-0000-4000-8000-00000000000a" {
+		t.Fatalf("expected guest username, got %v", order["username"])
+	}
+
+	// No guest identity at all: still 401.
+	resp = doReq("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{{"product_id": 1, "quantity": 1}},
+	}, "", true)
+	if resp.status != 401 {
+		t.Fatalf("expected 401 for anonymous order without guest id, got %d", resp.status)
+	}
+}
+
+// Guest merge at signup: cart, wishlist and orders move to the new account.
+func TestSignupMergesGuestData(t *testing.T) {
+	guestID := "00000000-0000-4000-8000-00000000000b"
+	guestHeader := map[string]string{"X-Guest-Id": guestID}
+
+	// Seed guest state: one order, one cart item, one wishlist entry. The
+	// order must come first: a completed order empties the guest cart.
+	if resp := doReqWithHeaders("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"product_id": 3, "quantity": 1, "price": 42.0, "name": "Thing", "currency": "USD"},
+		},
+	}, "", guestHeader); resp.status != 201 {
+		t.Fatalf("guest order failed: %d", resp.status)
+	}
+	if resp := doReqWithHeaders("POST", "/api/cart", map[string]interface{}{
+		"product_id": 7, "quantity": 2, "price": 5.0, "name": "Gadget", "currency": "USD",
+	}, "", guestHeader); resp.status != 200 {
+		t.Fatalf("guest cart add failed: %d", resp.status)
+	}
+	if resp := doReqWithHeaders("POST", "/api/wishlist", map[string]interface{}{"product_id": 9}, "", guestHeader); resp.status != 200 {
+		t.Fatalf("guest wishlist add failed: %d", resp.status)
+	}
+
+	// Signup WITH the guest cookie (the browser forwards it on same-host
+	// cross-port requests).
+	signupBody := `{"username":"mergeuser","email":"merge@test.com","password":"pass1234"}`
+	req2, _ := http.NewRequest("POST", testServer.URL+"/api/auth/signup", strings.NewReader(signupBody))
+	req2.Header.Set("Content-Type", "application/json")
+	req2.AddCookie(&http.Cookie{Name: "guest_id", Value: guestID})
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatalf("signup request failed: %v", err)
+	}
+	defer resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		b, _ := io.ReadAll(resp2.Body)
+		t.Fatalf("expected signup 200, got %d: %s", resp2.StatusCode, string(b))
+	}
+	var sessToken string
+	for _, c := range resp2.Cookies() {
+		if c.Name == "session_token" {
+			sessToken = c.Value
+		}
+	}
+
+	// Cart merged.
+	resp := doReq("GET", "/api/cart", nil, sessToken, false)
+	var cart []map[string]interface{}
+	jsonBody(&resp, &cart)
+	if len(cart) != 1 || cart[0]["product_id"] != float64(7) {
+		t.Fatalf("expected merged cart with product 7, got %v", cart)
+	}
+
+	// Wishlist merged.
+	resp = doReq("GET", "/api/wishlist", nil, sessToken, false)
+	var wl []float64
+	jsonBody(&resp, &wl)
+	if len(wl) != 1 || wl[0] != 9 {
+		t.Fatalf("expected merged wishlist [9], got %v", wl)
+	}
+
+	// Order reassigned to the account.
+	resp = doReq("GET", "/api/orders", nil, sessToken, false)
+	var orders []map[string]interface{}
+	jsonBody(&resp, &orders)
+	if len(orders) != 1 {
+		t.Fatalf("expected 1 merged order, got %d", len(orders))
+	}
+
+	// Guest cart is now empty.
+	resp = doReqWithHeaders("GET", "/api/cart", nil, "", guestHeader)
+	var guestCart []map[string]interface{}
+	jsonBody(&resp, &guestCart)
+	if len(guestCart) != 0 {
+		t.Fatalf("expected guest cart cleared after merge, got %d items", len(guestCart))
+	}
+}
+
+// Loyalty points redemption at checkout: caps at the order total, rejects
+// when the balance is insufficient, and deducts from the balance.
+func TestOrderPointsRedemption(t *testing.T) {
+	token := signupAndGetToken(t, "pointredeem", "pointredeem@test.com", "pass1234")
+
+	// Give the user 500 points directly.
+	store.mu.Lock()
+	store.Rewards["pointredeem"] = &RewardData{Points: 500, Lifetime: 500, Redeemed: make(map[string]bool)}
+	store.mu.Unlock()
+
+	// Order total 10.00 => max redeemable 1000, request 300 (= $3 off).
+	resp := doReq("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"product_id": 1, "quantity": 1, "price": 10.0, "name": "Widget", "currency": "USD"},
+		},
+		"points_to_redeem": 300,
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+	var order map[string]interface{}
+	jsonBody(&resp, &order)
+	if order["total"] != 7.0 {
+		t.Fatalf("expected total 7.0 after 300 points redeemed, got %v", order["total"])
+	}
+	if order["points_redeemed"] != float64(300) {
+		t.Fatalf("expected points_redeemed 300, got %v", order["points_redeemed"])
+	}
+	if order["points_earned"] != float64(7) {
+		t.Fatalf("expected points_earned 7, got %v", order["points_earned"])
+	}
+
+	// Balance: 500 - 300 + 7 = 207.
+	resp = doReq("GET", "/api/rewards", nil, token, false)
+	var rewards map[string]interface{}
+	jsonBody(&resp, &rewards)
+	if rewards["points"] != float64(207) {
+		t.Fatalf("expected 207 points after redemption, got %v", rewards["points"])
+	}
+
+	// Insufficient balance: user now has 207, request 5000.
+	resp = doReq("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"product_id": 1, "quantity": 1, "price": 10.0, "name": "Widget", "currency": "USD"},
+		},
+		"points_to_redeem": 5000,
+	}, token, true)
+	if resp.status != 400 {
+		t.Fatalf("expected 400 for insufficient points, got %d: %s", resp.status, string(resp.body))
+	}
+}
+
+// Redemption is capped at the order value: 200 points cannot take a $1 order
+// below zero.
+func TestOrderPointsRedemptionCappedAtTotal(t *testing.T) {
+	token := signupAndGetToken(t, "pointcap", "pointcap@test.com", "pass1234")
+	store.mu.Lock()
+	store.Rewards["pointcap"] = &RewardData{Points: 10000, Lifetime: 10000, Redeemed: make(map[string]bool)}
+	store.mu.Unlock()
+
+	resp := doReq("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"product_id": 1, "quantity": 1, "price": 1.0, "name": "Widget", "currency": "USD"},
+		},
+		"points_to_redeem": 10000,
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+	var order map[string]interface{}
+	jsonBody(&resp, &order)
+	if order["total"] != 0.0 {
+		t.Fatalf("expected total 0.0 (capped at order value), got %v", order["total"])
+	}
+	if order["points_redeemed"] != float64(100) {
+		t.Fatalf("expected points_redeemed capped to 100, got %v", order["points_redeemed"])
+	}
+}
+
+// Order tracking timeline: creation seeds the history and status updates
+// append to it.
+func TestOrderStatusHistory(t *testing.T) {
+	token := signupAndGetToken(t, "tracking", "tracking@test.com", "pass1234")
+	resp := doReq("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{
+			{"product_id": 1, "quantity": 1, "price": 10.0, "name": "Widget", "currency": "USD"},
+		},
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d", resp.status)
+	}
+	var order map[string]interface{}
+	jsonBody(&resp, &order)
+	orderID, _ := order["id"].(string)
+
+	history, ok := order["status_history"].([]interface{})
+	if !ok || len(history) != 1 {
+		t.Fatalf("expected 1 history entry on creation, got %v", order["status_history"])
+	}
+
+	resp = doReq("PUT", "/api/orders/"+orderID, map[string]string{"status": "shipped"}, token, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on status update, got %d: %s", resp.status, string(resp.body))
+	}
+	jsonBody(&resp, &order)
+	history, ok = order["status_history"].([]interface{})
+	if !ok || len(history) != 2 {
+		t.Fatalf("expected 2 history entries after update, got %v", order["status_history"])
+	}
+	last, _ := history[1].(map[string]interface{})
+	if last["status"] != "shipped" {
+		t.Fatalf("expected last history entry 'shipped', got %v", last["status"])
+	}
+	if last["at"] == "" {
+		t.Fatal("expected timestamp on history entry")
+	}
+}
+
+// Product Q&A: anyone signed in (or a guest) can ask; only admins can answer.
+func TestQuestionsLifecycle(t *testing.T) {
+	asker := signupAndGetToken(t, "asker", "asker@test.com", "pass1234")
+	admin := loginAndGetToken(t, "admin", "admin")
+
+	resp := doReq("POST", "/api/questions", map[string]interface{}{
+		"product_id": 1,
+		"question":   "Does this ship with a charger?",
+	}, asker, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201 for question, got %d: %s", resp.status, string(resp.body))
+	}
+	var q map[string]interface{}
+	jsonBody(&resp, &q)
+	questionID := int(q["id"].(float64))
+
+	// Non-admin cannot answer.
+	resp = doReq("PUT", fmt.Sprintf("/api/questions/%d", questionID), map[string]string{"answer": "yes"}, asker, true)
+	if resp.status != 403 {
+		t.Fatalf("expected 403 for non-admin answer, got %d", resp.status)
+	}
+
+	// Admin answers.
+	resp = doReq("PUT", fmt.Sprintf("/api/questions/%d", questionID), map[string]string{"answer": "Yes, USB-C included."}, admin, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 for admin answer, got %d: %s", resp.status, string(resp.body))
+	}
+	jsonBody(&resp, &q)
+	if q["answer"] != "Yes, USB-C included." || q["answered_by"] != "admin" {
+		t.Fatalf("expected answer stored, got %v", q)
+	}
+
+	// Listing by product returns it.
+	resp = doReq("GET", "/api/questions?product_id=1", nil, "", false)
+	var list []map[string]interface{}
+	jsonBody(&resp, &list)
+	found := false
+	for _, item := range list {
+		if int(item["id"].(float64)) == questionID {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("expected question %d in product list", questionID)
+	}
+
+	// Empty question rejected.
+	resp = doReq("POST", "/api/questions", map[string]interface{}{"product_id": 1, "question": "  "}, asker, true)
+	if resp.status != 400 {
+		t.Fatalf("expected 400 for empty question, got %d", resp.status)
 	}
 }

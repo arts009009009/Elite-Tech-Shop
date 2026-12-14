@@ -50,10 +50,21 @@ export function RewardsProvider({ children }: { children: ReactNode }) {
         setLifetimePoints(prev => prev + amount);
       }
     };
+    // Server-authoritative sync: emitted after checkout so the local balance
+    // matches what the Go backend actually stored (redemption + earnings).
+    const handleSync = (event: Event) => {
+      const detail = (event as CustomEvent<{ points?: number; lifetime?: number; redeemed?: Record<string, boolean> }>).detail;
+      if (!detail) return;
+      if (Number.isFinite(detail.points)) setPoints(Math.max(0, Math.trunc(detail.points as number)));
+      if (Number.isFinite(detail.lifetime)) setLifetimePoints(Math.max(0, Math.trunc(detail.lifetime as number)));
+      if (detail.redeemed && typeof detail.redeemed === "object") setRedeemedPerks(Object.keys(detail.redeemed));
+    };
     window.addEventListener("add-reward-points", handleAddPoints);
+    window.addEventListener("rewards-sync", handleSync);
     return () => {
       window.removeEventListener("rewards-reset", handleReset);
       window.removeEventListener("add-reward-points", handleAddPoints);
+      window.removeEventListener("rewards-sync", handleSync);
     };
   }, []);
 

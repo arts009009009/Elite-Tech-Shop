@@ -154,11 +154,12 @@ export default function Checkout() {
   const cartCtx = useCart();
   const userCtx = useUser();
   const { appliedCode, discountAmount, discountLabel, applyCode, removeDiscount, availableCodes } = useDiscount();
-  const { addPoints } = useRewards();
+  const { points: rewardPoints } = useRewards();
   const { initializeStock } = useInventory();
   const router = useRouter();
   const [discountInput, setDiscountInput] = useState("");
   const [discountError, setDiscountError] = useState("");
+  const [pointsInput, setPointsInput] = useState("");
   const [placing, setPlacing] = useState(false);
   const [orderId, setOrderId] = useState<string | null>(null);
   const [createdTotal, setCreatedTotal] = useState(0);
@@ -166,6 +167,29 @@ export default function Checkout() {
 
   const subtotal = cartCtx.cart.reduce((sum, item) => sum + item.price * item.quantity, 0) || 0;
   const total = Math.max(0, subtotal - discountAmount);
+  // Loyalty redemption: 100 points = 1 currency unit, capped by both the
+  // balance and the order value. Only signed-in users have a balance.
+  const maxRedeemable = userCtx.user ? Math.max(0, Math.min(rewardPoints, Math.floor(total * 100))) : 0;
+  const pointsRedeeming = Math.max(0, Math.min(Math.trunc(Number(pointsInput) || 0), maxRedeemable));
+  const pointsValue = pointsRedeeming / 100;
+  const finalTotal = Math.max(0, total - pointsValue);
+
+  const handleRedeemMax = useCallback(() => {
+    setPointsInput(String(maxRedeemable));
+  }, [maxRedeemable]);
+
+  const syncRewardsFromServer = useCallback(async () => {
+    if (!userCtx.user) return;
+    try {
+      const { goFetch } = await import("@/lib/goFetch");
+      const res = await goFetch("/api/rewards");
+      if (!res.ok) return;
+      const data = await res.json();
+      window.dispatchEvent(new CustomEvent("rewards-sync", {
+        detail: { points: data.points, lifetime: data.lifetime, redeemed: data.redeemed },
+      }));
+    } catch {}
+  }, [userCtx.user]);
 
   const handleApplyDiscount = useCallback(async () => {
     const code = discountInput.trim();
@@ -176,11 +200,18 @@ export default function Checkout() {
   }, [discountInput, subtotal, applyCode]);
 
   const handleCheckout = useCallback(async () => {
-    if (!userCtx.user) { window.dispatchEvent(new CustomEvent("notify", { detail: "Please login before checkout!" })); return; }
     if (placing) return;
+    if (!userCtx.user && !cartCtx.cart.length) {
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Your cart is empty!" }));
+      return;
+    }
     setPlacing(true);
     try {
-      const result = await cartCtx.placeOrder(userCtx.user.username, appliedCode || undefined);
+      const result = await cartCtx.placeOrder(
+        userCtx.user?.username ?? null,
+        appliedCode || undefined,
+        pointsRedeeming || undefined,
+      );
       if (!result.success || !result.order) {
         // placeOrder already notified; keep the user on this page.
         return;
@@ -190,13 +221,19 @@ export default function Checkout() {
       setOrderId(order.id);
       setCreatedTotal(order.total);
       setCreatedCurrency(order.currency || "USD");
-      const earnedPoints = Math.round(order.total);
-      addPoints(earnedPoints);
-      window.dispatchEvent(new CustomEvent("notify", { detail: `Order created! Pay now or later. Earned ${earnedPoints} rewards points.` }));
+      if (userCtx.user) {
+        // The backend already applied redemption + earnings to the balance;
+        // sync the local context with the server's authoritative numbers.
+        await syncRewardsFromServer();
+        const earnedPoints = order.pointsEarned ?? Math.round(order.total);
+        window.dispatchEvent(new CustomEvent("notify", { detail: `Order created! Pay now or later. Earned ${earnedPoints} rewards points.` }));
+      } else {
+        window.dispatchEvent(new CustomEvent("notify", { detail: "Order placed as guest! Sign up to keep your order history." }));
+      }
     } finally {
       setPlacing(false);
     }
-  }, [cartCtx, userCtx, appliedCode, addPoints, initializeStock, placing]);
+  }, [cartCtx, userCtx, appliedCode, pointsRedeeming, initializeStock, placing, syncRewardsFromServer]);
 
   const handlePaymentSuccess = useCallback((paymentId: string) => {
     window.dispatchEvent(new CustomEvent("notify", { detail: `Payment successful! ID: ${paymentId}` }));
@@ -223,7 +260,7 @@ export default function Checkout() {
 
         {!userCtx.user && (
           <div className="co-login-note">
-            You must login to place an order.
+            Checking out as a guest — your order and cart merge automatically when you sign up afterwards.
           </div>
         )}
 
@@ -231,7 +268,7 @@ export default function Checkout() {
             so the Quick Pay / Pay-later step must live OUTSIDE the
             cart-empty ternary — otherwise it unmounts the instant the order
             succeeds and the user can never pay. */}
-        {userCtx.user && orderId ? (
+        {orderId ? (
           <div className="co-card">
             <h3 className="co-section-title">Quick Pay — Order {orderId}</h3>
             <OneTapPayment
@@ -305,6 +342,43 @@ export default function Checkout() {
             </div>
 
             <div className="co-card">
+              <h3 className="co-section-title">Loyalty Points</h3>
+              {userCtx.user && maxRedeemable > 0 ? (
+                <>
+                  <p style={{ fontSize: 13, margin: "0 0 8px" }}>
+                    Balance: <strong style={{ color: "var(--accent, #00d4ff)" }}>{rewardPoints}</strong> points
+                    (100 pts = {formatCurrency(1)})
+                  </p>
+                  <div className="co-discount-row">
+                    <input
+                      className="co-discount-input"
+                      type="number"
+                      min={0}
+                      max={maxRedeemable}
+                      value={pointsInput}
+                      onChange={(e) => setPointsInput(e.target.value)}
+                      placeholder={`Points to redeem (max ${maxRedeemable})`}
+                      aria-label="Points to redeem"
+                    />
+                    <button className="co-discount-btn" onClick={handleRedeemMax}>Max</button>
+                  </div>
+                  {pointsRedeeming > 0 && (
+                    <div className="co-discount-success">
+                      <span>Redeeming {pointsRedeeming} points = -{formatCurrency(pointsValue)}</span>
+                      <button onClick={() => setPointsInput("")} style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", fontSize: 16 }}>&#10005;</button>
+                    </div>
+                  )}
+                </>
+              ) : (
+                <p style={{ fontSize: 13, margin: 0, opacity: 0.6 }}>
+                  {userCtx.user
+                    ? "Earn points on this order — you'll be able to redeem them at your next checkout."
+                    : "Sign up to earn and redeem loyalty points."}
+                </p>
+              )}
+            </div>
+
+            <div className="co-card">
               <div className="co-summary-row">
                 <span>Subtotal</span>
                 <span>{formatCurrency(subtotal)}</span>
@@ -315,20 +389,30 @@ export default function Checkout() {
                   <span>-{formatCurrency(discountAmount)}</span>
                 </div>
               )}
+              {pointsRedeeming > 0 && (
+                <div className="co-summary-row" style={{ color: "var(--neon-green)" }}>
+                  <span>Loyalty points ({pointsRedeeming})</span>
+                  <span>-{formatCurrency(pointsValue)}</span>
+                </div>
+              )}
               <div className="co-summary-total">
                 <span>Total</span>
-                <span>{formatCurrency(total)}</span>
+                <span>{formatCurrency(finalTotal)}</span>
               </div>
-              <p className="co-points-note">You&apos;ll earn ~{Math.round(total)} rewards points</p>
+              <p className="co-points-note">
+                {userCtx.user
+                  ? `You'll earn ~${Math.max(0, Math.round(finalTotal))} rewards points`
+                  : "Sign up to earn rewards points on this order"}
+              </p>
             </div>
 
             {!orderId && (
               <button
                 className="co-apply-btn"
                 onClick={handleCheckout}
-                disabled={placing || !userCtx.user}
+                disabled={placing}
               >
-                {placing ? "Placing order..." : "Place Order"}
+                {placing ? "Placing order..." : userCtx.user ? "Place Order" : "Place Order as Guest"}
               </button>
             )}
           </div>

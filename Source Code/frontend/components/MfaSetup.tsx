@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { zigPlatform } from "@/lib/zig-platform";
 
 export default function MfaSetup() {

@@ -24,8 +24,8 @@ export default function CartPage() {
     if (!userCtx?.user || cartCtx.cart.length === 0) return;
     try {
       await zigPlatform.saveAbandonedCart({
-          cart_id: `cart-${userCtx.user.id}`,
-          user_id: userCtx.user.id,
+          cart_id: `cart-${userCtx.user.username}`,
+          user_id: userCtx.user.username,
           items_json: JSON.stringify(cartCtx.cart),
           total_cents: Math.round(cartCtx.cartTotal * 100),
           created_at: Date.now(),
@@ -46,7 +46,7 @@ export default function CartPage() {
   return (
     <>
       <Navbar />
-      {userCtx?.user && <AbandonedCartBanner userId={userCtx.user.id} />}
+      {userCtx?.user && <AbandonedCartBanner userId={userCtx.user.username} />}
       <div className="container" style={{ paddingTop: 24, paddingBottom: 24 }}>
         <div className="page-card">
           <h2 className="mb-4">Shopping Cart</h2>

@@ -50,10 +50,49 @@ export default function MinigamePage() {
   const [pointerLocked, setPointerLocked] = useState(false);
   const [graphicsLevel, setGraphicsLevel] = useState<1 | 4 | 16>(1);
   const [loadError, setLoadError] = useState<string | null>(null);
+  // Build score: every block placed feeds the shop crossover — each
+  // BUILD_SCORE_PER_REWARD placed blocks converts into reward points via the
+  // "add-reward-points" event handled by RewardsContext.
+  const [blocksPlaced, setBlocksPlaced] = useState(0);
+  const [highScore, setHighScore] = useState(0);
+  const blocksPlacedRef = useRef(0);
+  const rewardedMilestoneRef = useRef(0);
   const selectedRef = useRef(0);
   const graphicsLevelRef = useRef(1);
   const rebuildRef = useRef<((subdiv: number) => void) | null>(null);
   const hotbarCanvasRefs = useRef<(HTMLCanvasElement | null)[]>([]);
+
+  const BLOCKS_PER_REWARD = 100;
+  const POINTS_PER_MILESTONE = 50;
+
+  useEffect(() => {
+    try {
+      const saved = Number(localStorage.getItem("frostcraft_best_builds"));
+      if (Number.isFinite(saved) && saved > 0) setHighScore(Math.trunc(saved));
+    } catch {}
+  }, []);
+
+  const registerBlockPlaced = useCallback(() => {
+    blocksPlacedRef.current += 1;
+    const placed = blocksPlacedRef.current;
+    setBlocksPlaced(placed);
+    if (placed >= (rewardedMilestoneRef.current + 1) * BLOCKS_PER_REWARD) {
+      rewardedMilestoneRef.current = Math.floor(placed / BLOCKS_PER_REWARD);
+      window.dispatchEvent(new CustomEvent("add-reward-points", { detail: POINTS_PER_MILESTONE }));
+      window.dispatchEvent(new CustomEvent("notify", {
+        detail: `Build milestone! ${rewardedMilestoneRef.current * BLOCKS_PER_REWARD} blocks placed — ${POINTS_PER_MILESTONE} rewards points added.`,
+      }));
+    }
+    try {
+      const saved = Number(localStorage.getItem("frostcraft_best_builds")) || 0;
+      if (placed > saved) {
+        localStorage.setItem("frostcraft_best_builds", String(placed));
+        setHighScore(placed);
+      }
+      // The Frostbite OS share card reads this for the session total.
+      localStorage.setItem("frostcraft_session_builds", String(placed));
+    } catch {}
+  }, []);
 
   const drawHotbar = useCallback(() => {
     hotbarCanvasRefs.current.forEach((cvs, i) => {
@@ -269,6 +308,7 @@ export default function MinigamePage() {
             const px = hit[3], py = hit[4], pz = hit[5];
             if (blockType !== 7 || world.get_block_at(px, py, pz) !== 7) {
               world.set_block(px, py, pz, blockType);
+              registerBlockPlaced();
               mesh = world.get_mesh(graphicsLevelRef.current);
               verts = mesh.length / F;
               gl.bindBuffer(gl.ARRAY_BUFFER, buf);
@@ -544,6 +584,12 @@ export default function MinigamePage() {
         <div>WASD/Arrows Move | Space Jump</div>
         <div>Left Click Mine | Right Click Place</div>
         <div>1-9 or Scroll Select Block</div>
+        <div style={{ marginTop: 6, color: "#00ff41" }}>
+          Blocks placed: {blocksPlaced} (best {highScore})
+        </div>
+        <div style={{ fontSize: 11, opacity: 0.8 }}>
+          {BLOCKS_PER_REWARD} blocks = {POINTS_PER_MILESTONE} rewards points
+        </div>
       </div>
 
       <div style={{ position: "fixed", bottom: 16, left: "50%", transform: "translateX(-50%)", zIndex: 100, display: "flex", gap: 4, background: "rgba(0,0,0,0.5)", padding: 6, borderRadius: 8 }}>

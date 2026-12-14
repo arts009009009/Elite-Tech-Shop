@@ -15,6 +15,7 @@ const MediaPlayerApp = dynamic(() => import("@/app/frostbite-os/mediaplayer/page
 const BrowserApp = dynamic(() => import("@/app/frostbite-os/browser/page"), { ssr: false });
 const SystemMonitorApp = dynamic(() => import("./SystemMonitor"), { ssr: false });
 const FrostCraftApp = dynamic(() => import("@/app/frostbite-os/frostcraft/page"), { ssr: false });
+const ShareCardApp = dynamic(() => import("./ShareCard"), { ssr: false });
 
 function Wrap({ children }: { children: React.ReactNode }) {
   return (
@@ -50,4 +51,5 @@ export const APP_COMPONENTS: Record<string, ComponentType> = {
   browser: () => <Wrap><BrowserApp /></Wrap>,
   sysmon: () => <AppWrap><SystemMonitorApp asApp /></AppWrap>,
   frostcraft: () => <AppWrap><FrostCraftApp /></AppWrap>,
+  sharecard: () => <AppWrap><ShareCardApp /></AppWrap>,
 };
