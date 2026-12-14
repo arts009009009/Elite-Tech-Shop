@@ -70,6 +70,11 @@ export const zigPlatform = {
 
   // feature flags
   flags: () => zig("/flags"),
+  flagSet: (key: string, enabled: boolean, rollout = 0) =>
+    zig("/flags", {
+      method: "POST",
+      body: JSON.stringify({ key, enabled: enabled ? "true" : "false", rollout }),
+    }),
   flagCheck: (key: string, userId?: string) =>
     zig("/flags/check", {
       method: "POST",

@@ -1,14 +1,18 @@
 "use client";
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { useCart } from "@/context/CartContext";
 import { useDiscount } from "@/context/DiscountContext";
 import { useUser } from "@/context/UserContext";
 import { useInventory } from "@/context/InventoryContext";
 import { useRewards } from "@/context/RewardsContext";
-import { formatCurrency } from "@/lib/utils";
+import { useCurrency } from "@/context/CurrencyContext";
+import { zigPlatform } from "@/lib/zig-platform";
 import Navbar from "@/components/Navbar";
 import OneTapPayment from "@/components/OneTapPayment";
+
+// Must match GiftWrapFee in the Go backend; the server recomputes it anyway.
+const GIFT_WRAP_FEE = 4.99;
 
 const checkoutCss = `
   .co-page { padding: 24px 16px 120px; max-width: 768px; margin: 0 auto; }
@@ -156,6 +160,7 @@ export default function Checkout() {
   const { appliedCode, discountAmount, discountLabel, applyCode, removeDiscount, availableCodes } = useDiscount();
   const { points: rewardPoints } = useRewards();
   const { initializeStock } = useInventory();
+  const { format: fmt } = useCurrency();
   const router = useRouter();
   const [discountInput, setDiscountInput] = useState("");
   const [discountError, setDiscountError] = useState("");
@@ -164,9 +169,27 @@ export default function Checkout() {
   const [orderId, setOrderId] = useState<string | null>(null);
   const [createdTotal, setCreatedTotal] = useState(0);
   const [createdCurrency, setCreatedCurrency] = useState("USD");
+  // Gift options (F6)
+  const [giftWrap, setGiftWrap] = useState(false);
+  const [giftMessage, setGiftMessage] = useState("");
+  // Step-up MFA at checkout (F5): enforced when the Zig feature flag is on
+  // and the shopper is signed in.
+  const [stepUpRequired, setStepUpRequired] = useState(false);
+  const [mfaCode, setMfaCode] = useState("");
+
+  useEffect(() => {
+    let cancelled = false;
+    zigPlatform.flagCheck("checkout_step_up_mfa", userCtx.user?.username)
+      .then((res) => res.json())
+      .then((json: { enabled?: boolean }) => {
+        if (!cancelled) setStepUpRequired(Boolean(json.enabled) && Boolean(userCtx.user));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [userCtx.user]);
 
   const subtotal = cartCtx.cart.reduce((sum, item) => sum + item.price * item.quantity, 0) || 0;
-  const total = Math.max(0, subtotal - discountAmount);
+  const total = Math.max(0, subtotal - discountAmount + (giftWrap ? GIFT_WRAP_FEE : 0));
   // Loyalty redemption: 100 points = 1 currency unit, capped by both the
   // balance and the order value. Only signed-in users have a balance.
   const maxRedeemable = userCtx.user ? Math.max(0, Math.min(rewardPoints, Math.floor(total * 100))) : 0;
@@ -207,10 +230,24 @@ export default function Checkout() {
     }
     setPlacing(true);
     try {
+      if (stepUpRequired) {
+        try {
+          const res = await zigPlatform.mfaVerify(mfaCode);
+          const json = await res.json();
+          if (!json.valid) {
+            window.dispatchEvent(new CustomEvent("notify", { detail: "Invalid authentication code." }));
+            return;
+          }
+        } catch {
+          window.dispatchEvent(new CustomEvent("notify", { detail: "Could not verify your authentication code." }));
+          return;
+        }
+      }
       const result = await cartCtx.placeOrder(
         userCtx.user?.username ?? null,
         appliedCode || undefined,
         pointsRedeeming || undefined,
+        { giftWrap, giftMessage: giftMessage.slice(0, 500) },
       );
       if (!result.success || !result.order) {
         // placeOrder already notified; keep the user on this page.
@@ -233,7 +270,7 @@ export default function Checkout() {
     } finally {
       setPlacing(false);
     }
-  }, [cartCtx, userCtx, appliedCode, pointsRedeeming, initializeStock, placing, syncRewardsFromServer]);
+  }, [cartCtx, userCtx, appliedCode, pointsRedeeming, initializeStock, placing, syncRewardsFromServer, stepUpRequired, mfaCode, giftWrap, giftMessage]);
 
   const handlePaymentSuccess = useCallback((paymentId: string) => {
     window.dispatchEvent(new CustomEvent("notify", { detail: `Payment successful! ID: ${paymentId}` }));
@@ -299,11 +336,11 @@ export default function Checkout() {
                   <div style={{ flex: 1 }}>
                     <p className="co-item-title">{item.title}</p>
                     <p className="co-item-detail">
-                      {item.quantity} x {formatCurrency(item.price, item.currency)}
+                      {item.quantity} x {fmt(item.price)}
                     </p>
                   </div>
                   <p className="co-item-price" style={{ color: "var(--accent, #00d4ff)" }}>
-                    {formatCurrency(item.price * item.quantity, item.currency)}
+                    {fmt(item.price * item.quantity)}
                   </p>
                 </div>
               ))}
@@ -347,7 +384,7 @@ export default function Checkout() {
                 <>
                   <p style={{ fontSize: 13, margin: "0 0 8px" }}>
                     Balance: <strong style={{ color: "var(--accent, #00d4ff)" }}>{rewardPoints}</strong> points
-                    (100 pts = {formatCurrency(1)})
+                    (100 pts = {fmt(1)})
                   </p>
                   <div className="co-discount-row">
                     <input
@@ -364,7 +401,7 @@ export default function Checkout() {
                   </div>
                   {pointsRedeeming > 0 && (
                     <div className="co-discount-success">
-                      <span>Redeeming {pointsRedeeming} points = -{formatCurrency(pointsValue)}</span>
+                      <span>Redeeming {pointsRedeeming} points = -{fmt(pointsValue)}</span>
                       <button onClick={() => setPointsInput("")} style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", fontSize: 16 }}>&#10005;</button>
                     </div>
                   )}
@@ -379,25 +416,69 @@ export default function Checkout() {
             </div>
 
             <div className="co-card">
+              <h3 className="co-section-title">Gift Options</h3>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 14, cursor: "pointer" }}>
+                <input type="checkbox" checked={giftWrap} onChange={(e) => setGiftWrap(e.target.checked)} />
+                <span>Gift wrap this order (+{fmt(GIFT_WRAP_FEE)})</span>
+              </label>
+              {giftWrap && (
+                <div style={{ marginTop: 12 }}>
+                  <textarea
+                    value={giftMessage}
+                    onChange={(e) => setGiftMessage(e.target.value.slice(0, 500))}
+                    placeholder="Gift message (printed on the packing slip, prices hidden on the invoice)..."
+                    maxLength={500}
+                    rows={3}
+                    style={{ width: "100%", padding: "10px 14px", fontSize: 14, background: "var(--bg, rgba(255,255,255,0.06))", border: "1px solid var(--border, rgba(255,255,255,0.15))", borderRadius: 8, color: "var(--text, #e0e0e0)", fontFamily: "inherit", resize: "vertical" }}
+                  />
+                  <p style={{ fontSize: 12, opacity: 0.5, margin: "4px 0 0", textAlign: "right" }}>{giftMessage.length}/500</p>
+                </div>
+              )}
+            </div>
+
+            {stepUpRequired && (
+              <div className="co-card">
+                <h3 className="co-section-title">Security Verification</h3>
+                <p style={{ fontSize: 13, margin: "0 0 8px", opacity: 0.7 }}>
+                  This order requires two-factor confirmation. Enter the code from your authenticator app.
+                </p>
+                <input
+                  className="co-discount-input"
+                  value={mfaCode}
+                  onChange={(e) => setMfaCode(e.target.value.trim())}
+                  placeholder="6-digit code"
+                  inputMode="numeric"
+                  aria-label="Two-factor code"
+                />
+              </div>
+            )}
+
+            <div className="co-card">
               <div className="co-summary-row">
                 <span>Subtotal</span>
-                <span>{formatCurrency(subtotal)}</span>
+                <span>{fmt(subtotal)}</span>
               </div>
+              {giftWrap && (
+                <div className="co-summary-row">
+                  <span>Gift wrap</span>
+                  <span>+{fmt(GIFT_WRAP_FEE)}</span>
+                </div>
+              )}
               {appliedCode && (
                 <div className="co-summary-row" style={{ color: "var(--neon-green)" }}>
                   <span>Discount ({discountLabel})</span>
-                  <span>-{formatCurrency(discountAmount)}</span>
+                  <span>-{fmt(discountAmount)}</span>
                 </div>
               )}
               {pointsRedeeming > 0 && (
                 <div className="co-summary-row" style={{ color: "var(--neon-green)" }}>
                   <span>Loyalty points ({pointsRedeeming})</span>
-                  <span>-{formatCurrency(pointsValue)}</span>
+                  <span>-{fmt(pointsValue)}</span>
                 </div>
               )}
               <div className="co-summary-total">
                 <span>Total</span>
-                <span>{formatCurrency(finalTotal)}</span>
+                <span>{fmt(finalTotal)}</span>
               </div>
               <p className="co-points-note">
                 {userCtx.user

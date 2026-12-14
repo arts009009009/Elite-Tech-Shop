@@ -1,11 +1,13 @@
 "use client";
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useCallback } from "react";
 import { useParams } from "next/navigation";
 import { useCart } from "@/context/CartContext";
 import { useReviews } from "@/context/ReviewContext";
 import { useLanguage } from "@/context/LanguageContext";
+import { useUser } from "@/context/UserContext";
+import { goFetch } from "@/lib/goFetch";
 import type { Review } from "@/context/ReviewContext";
-import { formatCurrency } from "@/lib/utils";
+import { useCurrency } from "@/context/CurrencyContext";
 import Navbar from "@/components/Navbar";
 import RecommendationsWidget from "@/components/RecommendationsWidget";
 import RecentlyViewedWidget from "@/components/RecentlyViewed";
@@ -233,12 +235,64 @@ export default function ProductDetails() {
   const params = useParams();
   const id = params?.id as string;
   const { language } = useLanguage();
+  const { format: fmt } = useCurrency();
   const [product, setProduct] = useState<Product | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const cartCtx = useCart();
   const reviewCtx = useReviews();
+  const userCtx = useUser();
   const [newReview, setNewReview] = useState("");
+  const [cadenceDays, setCadenceDays] = useState(30);
+  const [alertTarget, setAlertTarget] = useState("");
+  const [subscribing, setSubscribing] = useState(false);
+
+  const handleSubscribe = useCallback(async () => {
+    if (!product) return;
+    setSubscribing(true);
+    try {
+      const res = await goFetch("/api/subscriptions", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ product_id: product.id, quantity: 1, cadence_days: cadenceDays }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        window.dispatchEvent(new CustomEvent("notify", { detail: (data as { error?: string }).error || "Failed to subscribe." }));
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("notify", { detail: `Subscribed! A new order will be drafted every ${cadenceDays} days. Manage it in your profile.` }));
+    } catch {
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Failed to subscribe." }));
+    } finally {
+      setSubscribing(false);
+    }
+  }, [product, cadenceDays]);
+
+  const handleSetAlert = useCallback(async () => {
+    if (!product) return;
+    const target = Number(alertTarget);
+    if (!Number.isFinite(target) || target <= 0) {
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Enter a valid target price." }));
+      return;
+    }
+    try {
+      const res = await goFetch("/api/price-alerts", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ product_id: product.id, target }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        window.dispatchEvent(new CustomEvent("notify", { detail: (data as { error?: string }).error || "Failed to set alert." }));
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("notify", { detail: `We'll watch this price for you (target ${fmt(target)}).` }));
+      setAlertTarget("");
+    } catch {
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Failed to set alert." }));
+    }
+  }, [product, alertTarget, fmt]);
 
   const allProducts = useMemo(() => productTranslations.products.map((p: RawProduct) => ({
     id: p.id,
@@ -298,7 +352,7 @@ export default function ProductDetails() {
           <div className="pd-hero">
             <h2 className="pd-title">{product.title}</h2>
             {product.description && <p className="pd-desc">{product.description}</p>}
-            <p className="pd-price">{formatCurrency(product.price, product.currency || "USD")}</p>
+            <p className="pd-price">{fmt(product.price)}</p>
             <button className="pd-add-btn" onClick={handleAddToCart}>
               {uiStrings["AddToCart"]?.[language as Lang] ?? "Add to Cart"}
             </button>
@@ -328,6 +382,45 @@ export default function ProductDetails() {
             <h3 className="pd-section-title">Price History (30 days)</h3>
             <PriceHistoryChart productId={product.id} />
           </div>
+
+          {userCtx.user && (
+            <div className="pd-section">
+              <h3 className="pd-section-title">Subscribe &amp; Auto-Replenish</h3>
+              <p style={{ fontSize: 13, opacity: 0.7, margin: "0 0 8px" }}>
+                Get a new order drafted automatically. Pick a cadence and manage or cancel anytime from your profile.
+              </p>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <select
+                  value={cadenceDays}
+                  onChange={(e) => setCadenceDays(Number(e.target.value))}
+                  style={{ padding: "8px 12px", borderRadius: 8, border: "1px solid var(--border, rgba(255,255,255,0.15))", background: "var(--card-bg, #111)", color: "var(--text, #e0e0e0)" }}
+                  aria-label="Delivery cadence"
+                >
+                  <option value={30}>Every 30 days</option>
+                  <option value={60}>Every 60 days</option>
+                  <option value={90}>Every 90 days</option>
+                </select>
+                <button className="pd-review-submit" onClick={handleSubscribe} disabled={subscribing}>
+                  {subscribing ? "Subscribing..." : "Subscribe"}
+                </button>
+              </div>
+              <h3 className="pd-section-title" style={{ marginTop: 16 }}>Price Drop Alert</h3>
+              <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                <input
+                  className="pd-review-input"
+                  type="number"
+                  min="0"
+                  step="0.01"
+                  value={alertTarget}
+                  onChange={(e) => setAlertTarget(e.target.value)}
+                  placeholder={`Alert me below ${fmt(product.price * 0.8)}`}
+                  style={{ maxWidth: 220 }}
+                  aria-label="Target price"
+                />
+                <button className="pd-review-submit" onClick={handleSetAlert}>Set alert</button>
+              </div>
+            </div>
+          )}
 
           <div className="pd-section">
             <h3 className="pd-section-title">Questions &amp; Answers</h3>

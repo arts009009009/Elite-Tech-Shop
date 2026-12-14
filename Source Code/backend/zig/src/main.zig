@@ -80,6 +80,7 @@ const CircuitBreaker = struct {
     state: CircuitState,
     failures: u64,
     threshold: u64,
+    opened_at_ns: u64 = 0,
 };
 
 const RateLimitEntry = struct {
@@ -132,7 +133,9 @@ fn statusReason(code: u16) []const u8 {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         500 => "Internal Server Error",
+        503 => "Service Unavailable",
         else => "OK",
     };
 }
@@ -194,28 +197,73 @@ fn chaosApply(service: []const u8) !void {
     }
 }
 
-fn circuitBreakerAllow(service: []const u8) bool {
-    const cb = circuit_breakers.get(service);
-    if (cb) |c| {
-        return c.state != CircuitState.open;
-    }
-    return true;
-}
+// Per-client-IP request budget: sliding fixed window of one minute. Keys are
+// heap-duped because they come from the per-request stack. Fail open on OOM.
+const RateLimitPerMinute = 120;
 
 fn checkRateLimit(key: []const u8) bool {
     const now = nowNs() / 1_000_000_000;
-    const entry = rate_limits.get(key);
-    if (entry) |e| {
+    if (rate_limits.getEntry(key)) |entry| {
+        const e = entry.value_ptr;
         if (now - e.window_start >= 60) {
-            _ = rate_limits.put(key, .{ .key = key, .count = 1, .window_start = now });
+            e.count = 1;
+            e.window_start = now;
             return true;
         }
-        if (e.count >= 60) return false;
-        _ = rate_limits.put(key, .{ .key = key, .count = e.count + 1, .window_start = e.window_start });
+        if (e.count >= RateLimitPerMinute) return false;
+        e.count += 1;
         return true;
-    } else {
-        _ = rate_limits.put(key, .{ .key = key, .count = 1, .window_start = now });
-        return true;
+    }
+    const owned = allocator.dupe(u8, key) catch return true;
+    rate_limits.put(owned, .{ .key = owned, .count = 1, .window_start = now }) catch {};
+    return true;
+}
+
+// --- Circuit breaker ---
+
+const breakerFailureThreshold = 5;
+const breakerCooldownNs = 30 * std.time.ns_per_s;
+
+/// Records a request outcome for a service's breaker. On failure after the
+/// threshold the breaker opens; a failed probe while open re-arms the
+/// cooldown; success resets to closed.
+fn recordRequestOutcome(service: []const u8, ok: bool) void {
+    const gop = circuit_breakers.getOrPut(service) catch return;
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .{
+            .service = service,
+            .state = .closed,
+            .failures = 0,
+            .threshold = breakerFailureThreshold,
+            .opened_at_ns = 0,
+        };
+    }
+    const cb = gop.value_ptr;
+    if (ok) {
+        cb.failures = 0;
+        cb.state = .closed;
+        return;
+    }
+    cb.failures += 1;
+    if (cb.state == .open) {
+        cb.opened_at_ns = nowNs();
+        return;
+    }
+    if (cb.failures >= cb.threshold) {
+        cb.state = .open;
+        cb.opened_at_ns = nowNs();
+    }
+}
+
+/// A request is allowed while the breaker is closed. An open breaker allows a
+/// single half-open probe after the cooldown; the next outcome settles it.
+fn circuitBreakerAllow(service: []const u8) bool {
+    const cb = circuit_breakers.get(service) orelse return true;
+    switch (cb.state) {
+        .closed => return true,
+        .open, .half_open => {
+            return nowNs() - cb.opened_at_ns >= breakerCooldownNs;
+        },
     }
 }
 
@@ -228,7 +276,30 @@ fn handleRoot(stream: std.net.Stream) !void {
 }
 
 fn handleTraceList(stream: std.net.Stream) !void {
-    try writeJson(stream, 200, "{\"spans\":[]}");
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+    try out.appendSlice("{\"spans\":[");
+    var it = spans.iterator();
+    var first = true;
+    var count: usize = 0;
+    while (it.next()) |entry| {
+        if (count >= 50) break;
+        count += 1;
+        if (!first) try out.appendSlice(",");
+        first = false;
+        var buf: [512]u8 = undefined;
+        const s = try std.fmt.bufPrint(&buf, "{{\"trace_id\":\"{s}\",\"span_id\":\"{s}\",\"service_name\":\"{s}\",\"operation_name\":\"{s}\",\"end_ns\":{d},\"status\":\"{s}\"}}", .{
+            entry.value_ptr.trace_id,
+            entry.value_ptr.span_id,
+            entry.value_ptr.service_name,
+            entry.value_ptr.operation_name,
+            entry.value_ptr.end_ns,
+            entry.value_ptr.status,
+        });
+        try out.appendSlice(s);
+    }
+    try out.appendSlice("]}");
+    try writeJson(stream, 200, out.items);
 }
 
 fn handleTraceIngest(stream: std.net.Stream, body: []const u8) !void {
@@ -357,11 +428,64 @@ fn handleRateLimit(stream: std.net.Stream) !void {
 }
 
 fn handleCircuitBreakers(stream: std.net.Stream) !void {
-    try writeJson(stream, 200, "{\"breakers\":[]}");
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+    try out.appendSlice("{\"breakers\":[");
+    var it = circuit_breakers.iterator();
+    var first = true;
+    while (it.next()) |entry| {
+        if (!first) try out.appendSlice(",");
+        first = false;
+        var buf: [256]u8 = undefined;
+        const s = try std.fmt.bufPrint(&buf, "{{\"service\":\"{s}\",\"state\":\"{s}\",\"failures\":{d},\"threshold\":{d}}}", .{
+            entry.key_ptr.*,
+            @tagName(entry.value_ptr.state),
+            entry.value_ptr.failures,
+            entry.value_ptr.threshold,
+        });
+        try out.appendSlice(s);
+    }
+    try out.appendSlice("]}");
+    try writeJson(stream, 200, out.items);
 }
 
 fn handleFlags(stream: std.net.Stream) !void {
-    try writeJson(stream, 200, "{\"flags\":[]}");
+    var out = std.ArrayList(u8).init(allocator);
+    defer out.deinit();
+    try out.appendSlice("{\"flags\":[");
+    var it = flags.iterator();
+    var first = true;
+    while (it.next()) |entry| {
+        if (!first) try out.appendSlice(",");
+        first = false;
+        var buf: [256]u8 = undefined;
+        const s = try std.fmt.bufPrint(&buf, "{{\"key\":\"{s}\",\"enabled\":{},\"rollout\":{d}}}", .{
+            entry.key_ptr.*,
+            entry.value_ptr.enabled,
+            entry.value_ptr.rollout,
+        });
+        try out.appendSlice(s);
+    }
+    try out.appendSlice("]}");
+    try writeJson(stream, 200, out.items);
+}
+
+// POST /flags {key, enabled, rollout} creates or updates a feature flag.
+fn handleFlagSet(stream: std.net.Stream, body: []const u8) !void {
+    const key = extractJsonField(body, "key");
+    if (key.len == 0) {
+        try writeJson(stream, 400, "{\"error\":\"key required\"}");
+        return;
+    }
+    const enabled = std.mem.eql(u8, extractJsonField(body, "enabled"), "true");
+    const rollout = std.fmt.parseFloat(f64, extractJsonField(body, "rollout")) catch 0.0;
+
+    const owned = heapDupe(key);
+    const flag = FeatureFlag{ .key = owned, .enabled = enabled, .rollout = rollout };
+    if (flags.fetchPut(owned, flag) catch null) |kv| {
+        allocator.free(kv.key);
+    }
+    try writeJson(stream, 200, "{\"status\":\"ok\"}");
 }
 
 fn handleFlagCheck(stream: std.net.Stream, body: []const u8) !void {
@@ -465,11 +589,20 @@ fn stripPrefix(path: []const u8) []const u8 {
     return path;
 }
 
-fn dispatch(stream: std.net.Stream, method: []const u8, path: []const u8, body: []const u8) !void {
+fn dispatch(stream: std.net.Stream, method: []const u8, path: []const u8, body: []const u8, client_ip: []const u8) !void {
     const rel = stripPrefix(path);
 
     if (isMethod(method, "OPTIONS")) {
         try respOptions(stream);
+        return;
+    }
+
+    if (!checkRateLimit(client_ip)) {
+        try writeJson(stream, 429, "{\"error\":\"rate limit exceeded\"}");
+        return;
+    }
+    if (!circuitBreakerAllow("zig-platform")) {
+        try writeJson(stream, 503, "{\"error\":\"circuit breaker open\"}");
         return;
     }
 
@@ -498,6 +631,7 @@ fn dispatch(stream: std.net.Stream, method: []const u8, path: []const u8, body: 
         if (std.mem.eql(u8, rel, "/chaos/toggle")) { try handleChaosToggle(stream, body); return; }
         if (std.mem.eql(u8, rel, "/abandoned-carts/recover")) { try handleRecoverCart(stream, body); return; }
         if (std.mem.eql(u8, rel, "/gift-cards/validate")) { try handleGiftCardValidate(stream, body); return; }
+        if (std.mem.eql(u8, rel, "/flags")) { try handleFlagSet(stream, body); return; }
         if (std.mem.eql(u8, rel, "/flags/check")) { try handleFlagCheck(stream, body); return; }
         if (std.mem.eql(u8, rel, "/oauth/token")) { try handleOAuthToken(stream); return; }
         if (std.mem.eql(u8, rel, "/mfa/verify")) { try handleMfaVerify(stream); return; }
@@ -578,14 +712,20 @@ fn parseRequest(stream: std.net.Stream) !ParsedRequest {
     };
 }
 
-fn handleRequest(stream: std.net.Stream) !void {
+fn handleRequest(stream: std.net.Stream, client_addr: std.net.Address) !void {
+    // Derive the per-IP rate-limit key from the peer address. The formatted
+    // address lives in this frame, so the slice is valid for the request.
+    var addr_buf: [64]u8 = undefined;
+    const addr_full = std.fmt.bufPrint(&addr_buf, "{}", .{client_addr}) catch "unknown";
+    const ip = if (std.mem.lastIndexOfScalar(u8, addr_full, ':')) |ci| addr_full[0..ci] else addr_full;
+
     const req = parseRequest(stream) catch |err| {
         const code: u16 = if (err == error.TooBig) 413 else 400;
         writeJson(stream, code, "{\"error\":\"bad request\"}") catch {};
         return;
     };
     defer allocator.free(req.raw);
-    try dispatch(stream, req.method, req.path, req.body);
+    try dispatch(stream, req.method, req.path, req.body, ip);
 }
 
 // ============================================================================
@@ -613,10 +753,17 @@ pub fn main() !void {
             std.debug.print("accept error: {}\n", .{err});
             continue;
         };
-        handleRequest(connection.stream) catch |err| {
+        const handled = handleRequest(connection.stream, connection.address);
+        recordRequestOutcome("zig-platform", !isError(handled));
+        handled catch |err| {
             std.debug.print("request error: {}\n", .{err});
         };
         connection.stream.close();
     }
+}
+
+fn isError(result: anyerror!void) bool {
+    result catch return true;
+    return false;
 }
 

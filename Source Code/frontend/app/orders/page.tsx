@@ -20,7 +20,11 @@ const statuses = [
 
 type OrderItem = { id: number; title: string; price: number; currency: string; quantity: number };
 type StatusEvent = { status: string; at: string };
-type Order = { id: string; items: OrderItem[]; total: number; currency: string; date: string; user: string; status?: string; statusHistory?: StatusEvent[]; pointsRedeemed?: number; pointsEarned?: number };
+type Order = { id: string; items: OrderItem[]; total: number; currency: string; date: string; user: string; status?: string; statusHistory?: StatusEvent[]; pointsRedeemed?: number; pointsEarned?: number; giftWrap?: boolean; giftMessage?: string };
+type ReturnInfo = { id: string; order_id: string; status: string; reason?: string };
+
+// Must match ELITE_CANCEL_WINDOW_MINUTES on the Go backend (default 15).
+const CANCEL_WINDOW_MINUTES = 15;
 
 // Canonical pipeline used to draw the tracking timeline; events outside it
 // (cancelled, payment_failed) are rendered as terminal outliers.
@@ -126,11 +130,52 @@ function OrderTimeline({ order }: { order: Order }) {
   );
 }
 
-function OrderCard({ order }: { order: Order }) {
+function OrderCard({ order, returnInfo, onReturnRequested }: { order: Order; returnInfo?: ReturnInfo; onReturnRequested: () => void }) {
+  const cartCtx = useCart();
   const totalLabel = formatCurrency(order.total, order.currency);
   const status = getStatusInfo(order);
   const [showReview, setShowReview] = useState(false);
   const [showTracking, setShowTracking] = useState(false);
+  const [showReturnForm, setShowReturnForm] = useState(false);
+  const [returnReason, setReturnReason] = useState("");
+  const [cancelling, setCancelling] = useState(false);
+
+  const statusKey = order.status?.toLowerCase() ?? "";
+  const withinCancelWindow = (() => {
+    const created = new Date(order.date).getTime();
+    if (Number.isNaN(created)) return false;
+    return Date.now() - created < CANCEL_WINDOW_MINUTES * 60 * 1000;
+  })();
+  const canCancel = statusKey === "processing" && withinCancelWindow;
+  const canReturn = (statusKey === "shipped" || statusKey === "in transit" || statusKey === "delivered") && !returnInfo;
+
+  const handleCancel = useCallback(async () => {
+    setCancelling(true);
+    try { await cartCtx.cancelOrder(order.id); } finally { setCancelling(false); }
+  }, [cartCtx, order.id]);
+
+  const handleReturnSubmit = useCallback(async () => {
+    const reason = returnReason.trim();
+    if (!reason) return;
+    try {
+      const { goFetch } = await import("@/lib/goFetch");
+      const res = await goFetch("/api/returns", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ order_id: order.id, reason }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        window.dispatchEvent(new CustomEvent("notify", { detail: (data as { error?: string }).error || "Failed to request return." }));
+        return;
+      }
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Return requested. Track it below." }));
+      setShowReturnForm(false);
+      onReturnRequested();
+    } catch {
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Failed to request return." }));
+    }
+  }, [order.id, returnReason, onReturnRequested]);
 
   return (
     <div>
@@ -166,11 +211,44 @@ function OrderCard({ order }: { order: Order }) {
             <button className="btn btn-xs btn-outline-brand" onClick={() => setShowTracking(!showTracking)}>
               {showTracking ? "Hide tracking" : "Track order"}
             </button>
+            {canCancel && (
+              <button className="btn btn-xs btn-outline-danger" onClick={handleCancel} disabled={cancelling}>
+                {cancelling ? "Cancelling..." : "Cancel"}
+              </button>
+            )}
+            {canReturn && (
+              <button className="btn btn-xs btn-outline-brand" onClick={() => setShowReturnForm(!showReturnForm)}>
+                {showReturnForm ? "Close" : "Return"}
+              </button>
+            )}
             <button className="btn btn-xs btn-outline-brand" onClick={() => setShowReview(!showReview)}>
               {showReview ? "Cancel" : "Review"}
             </button>
           </div>
         </div>
+        {returnInfo && (
+          <p className="text-xs" style={{ color: "var(--accent, #00d4ff)", marginTop: 8 }}>
+            Return {returnInfo.id} — status: {returnInfo.status}
+          </p>
+        )}
+        {order.giftWrap && order.giftMessage && (
+          <p className="text-xs opacity-70" style={{ marginTop: 8 }}>Gift message: “{order.giftMessage}”</p>
+        )}
+        {showReturnForm && (
+          <div className="mt-3" style={{ borderTop: "1px solid var(--border, #e5e4e7)", paddingTop: 8 }}>
+            <p className="text-xs font-bold uppercase tracking-wide opacity-60 mb-1">Request a return</p>
+            <textarea
+              value={returnReason}
+              onChange={(e) => setReturnReason(e.target.value.slice(0, 500))}
+              rows={2}
+              placeholder="Tell us why you're returning this order..."
+              style={{ width: "100%", padding: 8, fontSize: 13, background: "var(--bg, rgba(255,255,255,0.06))", border: "1px solid var(--border, rgba(255,255,255,0.15))", borderRadius: 8, color: "var(--text, #e0e0e0)", fontFamily: "inherit", marginBottom: 8 }}
+            />
+            <button className="btn btn-xs btn-brand" onClick={handleReturnSubmit} disabled={!returnReason.trim()}>
+              Submit return request
+            </button>
+          </div>
+        )}
         {showTracking && (
           <div className="mt-3" style={{ borderTop: "1px solid var(--border, #e5e4e7)", paddingTop: 8 }}>
             <p className="text-xs font-bold uppercase tracking-wide opacity-60 mb-1">Tracking</p>
@@ -199,6 +277,7 @@ function OrderHistoryContent() {
   const [error, setError] = useState<string | null>(null);
   const [filterStatus, setFilterStatus] = useState<string>("all");
   const [searchTerm, setSearchTerm] = useState("");
+  const [returns, setReturns] = useState<ReturnInfo[]>([]);
   const username = userCtx.user?.username ?? null;
 
   const loadOrders = useCallback(() => {
@@ -207,20 +286,38 @@ function OrderHistoryContent() {
     cartCtx.loadOrdersForUser(username);
   }, [username, cartCtx]);
 
+  const loadReturns = useCallback(async () => {
+    if (!username) return;
+    try {
+      const { goFetch } = await import("@/lib/goFetch");
+      const res = await goFetch("/api/returns");
+      if (!res.ok) return;
+      const data = await res.json();
+      setReturns(Array.isArray(data) ? data : []);
+    } catch {}
+  }, [username]);
+
   const [ordersLoaded, setOrdersLoaded] = useState(false);
 
   useEffect(() => {
     if (!ordersLoaded) {
       // eslint-disable-next-line react-hooks/set-state-in-effect -- loadOrders triggers state update internally via cart context
       loadOrders();
+      loadReturns();
       setOrdersLoaded(true);
     }
-  }, [loadOrders, ordersLoaded]);
+  }, [loadOrders, loadReturns, ordersLoaded]);
 
   const userOrders: Order[] = useMemo(() => {
     const raw = cartCtx.orders;
     return Array.isArray(raw) ? raw : [];
   }, [cartCtx.orders]);
+
+  const returnsByOrder = useMemo(() => {
+    const map = new Map<string, ReturnInfo>();
+    for (const ret of returns) map.set(ret.order_id, ret);
+    return map;
+  }, [returns]);
 
   const filteredOrders = useMemo(() => {
     return userOrders.filter((order) => {
@@ -257,7 +354,7 @@ function OrderHistoryContent() {
         <div className="flex flex-col gap-0">
           {filteredOrders.map((order) => (
             <OrderErrorBoundary key={order.id} fallbackMessage="This order could not be displayed." onReset={loadOrders}>
-              <OrderCard order={order} />
+              <OrderCard order={order} returnInfo={returnsByOrder.get(order.id)} onReturnRequested={loadReturns} />
             </OrderErrorBoundary>
           ))}
         </div>

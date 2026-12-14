@@ -15,6 +15,7 @@ import { ReviewProvider } from "@/context/ReviewContext";
 import { RecommendationsProvider } from "@/context/RecommendationsContext";
 import { AchievementProvider } from "@/context/AchievementContext";
 import { ReferralProvider } from "@/context/ReferralContext";
+import { CurrencyProvider } from "@/context/CurrencyContext";
 import { PlatformProvider } from "@/context/PlatformContext";
 import Notification from "@/components/Notification";
 import StockAlerts from "@/components/StockAlerts";
@@ -55,6 +56,7 @@ export default function Providers({ children }: { children: React.ReactNode }) {
         <SearchProvider>
           <UserProvider>
             <LanguageProvider>
+              <CurrencyProvider>
               <CartProvider>
                 <DiscountProvider>
                   <InventoryProvider>
@@ -79,6 +81,7 @@ export default function Providers({ children }: { children: React.ReactNode }) {
                   </InventoryProvider>
                 </DiscountProvider>
               </CartProvider>
+              </CurrencyProvider>
             </LanguageProvider>
           </UserProvider>
         </SearchProvider>

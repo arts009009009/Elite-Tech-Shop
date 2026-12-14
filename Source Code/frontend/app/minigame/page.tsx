@@ -55,6 +55,8 @@ export default function MinigamePage() {
   // "add-reward-points" event handled by RewardsContext.
   const [blocksPlaced, setBlocksPlaced] = useState(0);
   const [highScore, setHighScore] = useState(0);
+  const [leaderboard, setLeaderboard] = useState<Array<{ rank: number; username: string; blocks: number }>>([]);
+  const [submittedScore, setSubmittedScore] = useState(false);
   const blocksPlacedRef = useRef(0);
   const rewardedMilestoneRef = useRef(0);
   const selectedRef = useRef(0);
@@ -69,6 +71,28 @@ export default function MinigamePage() {
     try {
       const saved = Number(localStorage.getItem("frostcraft_best_builds"));
       if (Number.isFinite(saved) && saved > 0) setHighScore(Math.trunc(saved));
+    } catch {}
+    // Public leaderboard from the Go backend.
+    fetch("/api/minigame/leaderboard")
+      .then((r) => (r.ok ? r.json() : []))
+      .then((data) => setLeaderboard(Array.isArray(data) ? data : []))
+      .catch(() => {});
+  }, []);
+
+  // Submit the current best to the Go-backed leaderboard once the user has a
+  // session (best-effort; the game keeps working offline either way).
+  const submitScore = useCallback(async (blocks: number) => {
+    try {
+      const { goFetch } = await import("@/lib/goFetch");
+      const res = await goFetch("/api/minigame/scores", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ blocks }),
+      });
+      if (!res.ok) return;
+      setSubmittedScore(true);
+      const lb = await fetch("/api/minigame/leaderboard").then((r) => (r.ok ? r.json() : []));
+      setLeaderboard(Array.isArray(lb) ? lb : []);
     } catch {}
   }, []);
 
@@ -590,7 +614,27 @@ export default function MinigamePage() {
         <div style={{ fontSize: 11, opacity: 0.8 }}>
           {BLOCKS_PER_REWARD} blocks = {POINTS_PER_MILESTONE} rewards points
         </div>
+        {leaderboard.length > 0 && (
+          <div style={{ marginTop: 8, fontSize: 11 }}>
+            <div style={{ fontWeight: "bold", color: "#ffd700" }}>Top builders</div>
+            {leaderboard.slice(0, 5).map((entry) => (
+              <div key={`${entry.rank}-${entry.username}`} style={{ opacity: 0.9 }}>
+                #{entry.rank} {entry.username} — {entry.blocks}
+              </div>
+            ))}
+          </div>
+        )}
       </div>
+      {highScore > 0 && !submittedScore && (
+        <div style={{ position: "fixed", top: 12, right: 12, zIndex: 100, fontFamily: "monospace", fontSize: 12 }}>
+          <button
+            onClick={() => submitScore(highScore)}
+            style={{ background: "rgba(0,212,255,0.9)", color: "#000", border: "none", borderRadius: 6, padding: "6px 10px", cursor: "pointer", fontWeight: "bold" }}
+          >
+            Submit score to leaderboard
+          </button>
+        </div>
+      )}
 
       <div style={{ position: "fixed", bottom: 16, left: "50%", transform: "translateX(-50%)", zIndex: 100, display: "flex", gap: 4, background: "rgba(0,0,0,0.5)", padding: 6, borderRadius: 8 }}>
         {hotbar.map((blockId, i) => (

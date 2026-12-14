@@ -66,7 +66,17 @@ type Order struct {
 	StatusHistory  []StatusEvent `json:"status_history,omitempty"`
 	PointsRedeemed int           `json:"points_redeemed,omitempty"`
 	PointsEarned   int           `json:"points_earned,omitempty"`
+	GiftWrap       bool          `json:"gift_wrap,omitempty"`
+	GiftMessage    string        `json:"gift_message,omitempty"`
 }
+
+// CancelWindowMinutes is how long after creation an order may be cancelled by
+// its owner. Overridable with ELITE_CANCEL_WINDOW_MINUTES.
+var CancelWindowMinutes = envPositiveInt("ELITE_CANCEL_WINDOW_MINUTES", 15)
+
+// GiftWrapFee is the flat surcharge for gift wrapping, added to the
+// server-computed order total before discount/points are applied.
+const GiftWrapFee = 4.99
 
 // StatusEvent is one entry in an order's tracking timeline.
 type StatusEvent struct {
@@ -119,6 +129,59 @@ type User struct {
 	Email        string `json:"email"`
 	PasswordHash string `json:"-"`
 	Role         string `json:"role"`
+	ReferralCode string `json:"referral_code,omitempty"`
+	ReferredBy   string `json:"referred_by,omitempty"`
+}
+
+// ReferralBonusPoints is granted to both the referrer and the new user when a
+// referral code is used at signup.
+const ReferralBonusPoints = 500
+
+// ReturnRequest tracks an RMA for a delivered order.
+type ReturnRequest struct {
+	ID          string        `json:"id"`
+	OrderID     string        `json:"order_id"`
+	Username    string        `json:"username"`
+	Reason      string        `json:"reason"`
+	Status      string        `json:"status"` // requested | approved | rejected | refunded
+	CreatedAt   string        `json:"created_at"`
+	UpdatedAt   string        `json:"updated_at,omitempty"`
+	RefundedPts int           `json:"refunded_points,omitempty"`
+	History     []StatusEvent `json:"history,omitempty"`
+}
+
+var returnStatuses = []string{"requested", "approved", "rejected", "refunded"}
+
+// Subscription is a recurring order draft for a single product.
+type Subscription struct {
+	ID          string `json:"id"`
+	Username    string `json:"username"`
+	ProductID   int    `json:"product_id"`
+	Quantity    int    `json:"quantity"`
+	CadenceDays int    `json:"cadence_days"`
+	NextRunAt   string `json:"next_run_at"`
+	Active      bool   `json:"active"`
+	CreatedAt   string `json:"created_at"`
+	LastOrderID string `json:"last_order_id,omitempty"`
+}
+
+var allowedCadences = []int{30, 60, 90}
+
+// PriceAlert watches a product for a price at or below the target.
+type PriceAlert struct {
+	ID        string  `json:"id"`
+	Username  string  `json:"username"`
+	ProductID int     `json:"product_id"`
+	Target    float64 `json:"target"`
+	Triggered bool    `json:"triggered"`
+	CreatedAt string  `json:"created_at"`
+}
+
+// MinigameScore is one blocks-built submission for the leaderboard.
+type MinigameScore struct {
+	Username  string `json:"username"`
+	Blocks    int    `json:"blocks"`
+	CreatedAt string `json:"created_at"`
 }
 
 type Session struct {
@@ -140,8 +203,15 @@ type Store struct {
 	Sessions       map[string]*Session     `json:"sessions"`
 	Profiles       map[string]*UserProfile `json:"profiles"`
 	Questions      []Question              `json:"questions"`
+	Returns        []ReturnRequest         `json:"returns"`
+	Subscriptions  []Subscription          `json:"subscriptions"`
+	PriceAlerts    []PriceAlert            `json:"price_alerts"`
+	MinigameScores []MinigameScore         `json:"minigame_scores"`
 	NextReviewID   int                     `json:"next_review_id"`
 	NextQuestionID int                     `json:"next_question_id"`
+	NextReturnID   int                     `json:"next_return_id"`
+	NextSubID      int                     `json:"next_sub_id"`
+	NextAlertID    int                     `json:"next_alert_id"`
 
 	// Index maps for O(1) lookups
 	UsersByUsername    map[string]int   // username -> index in Users
@@ -170,6 +240,9 @@ var store = &Store{
 	},
 	NextReviewID:   1,
 	NextQuestionID: 1,
+	NextReturnID:   1,
+	NextSubID:      1,
+	NextAlertID:    1,
 }
 
 func init() {
@@ -200,7 +273,12 @@ func checkPassword(hashedPassword, password string) bool {
 }
 
 func generateToken() (string, error) {
-	b := make([]byte, 32)
+	return randomToken(32)
+}
+
+// randomToken returns 2n hex characters of cryptographic randomness.
+func randomToken(n int) (string, error) {
+	b := make([]byte, n)
 	if _, err := rand.Read(b); err != nil {
 		return "", err
 	}
@@ -368,9 +446,10 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req struct {
-		Username string `json:"username"`
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Username     string `json:"username"`
+		Email        string `json:"email"`
+		Password     string `json:"password"`
+		ReferralCode string `json:"referral_code"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		errorResponse(w, "invalid request", 400)
@@ -403,6 +482,13 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Referral code generation: 10 random lowercase alphanumerics.
+	refCode, err := randomToken(5)
+	if err != nil {
+		refCode = ""
+		log.Printf("[ERROR] referral code generation failed: %v", err)
+	}
+
 	store.mu.Lock()
 	// Re-check under the write lock to avoid a TOCTOU duplicate.
 	if _, exists := store.UsersByUsername[req.Username]; exists {
@@ -417,6 +503,7 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 		Email:        req.Email,
 		PasswordHash: hash,
 		Role:         "user",
+		ReferralCode: refCode,
 	})
 	store.UsersByUsername[req.Username] = idx
 
@@ -428,6 +515,31 @@ func handleSignup(w http.ResponseWriter, r *http.Request) {
 
 	store.Wishlists[req.Username] = []int{}
 	store.Rewards[req.Username] = &RewardData{Points: 0, Lifetime: 0, Redeemed: make(map[string]bool)}
+
+	// Referral bonus: both parties get points when a valid code is presented.
+	// Self-referral and codes belonging to users already referred are ignored.
+	if req.ReferralCode != "" {
+		for i := range store.Users {
+			u := &store.Users[i]
+			if u.ReferralCode != "" && strings.EqualFold(u.ReferralCode, req.ReferralCode) {
+				if u.Username == req.Username {
+					break
+				}
+				if u.ReferredBy != "" {
+					break
+				}
+				u.ReferredBy = req.Username
+				if store.Rewards[u.Username] != nil {
+					store.Rewards[u.Username].Points += ReferralBonusPoints
+					store.Rewards[u.Username].Lifetime += ReferralBonusPoints
+				}
+				store.Rewards[req.Username].Points += ReferralBonusPoints
+				store.Rewards[req.Username].Lifetime += ReferralBonusPoints
+				store.Users[idx].ReferredBy = u.Username
+				break
+			}
+		}
+	}
 	// Guest checkout merge: if the signup carries the browser's guest_id,
 	// fold the anonymous visitor's cart, wishlist, orders and reward points
 	// into the freshly created account.
@@ -878,6 +990,8 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 			Total          float64    `json:"total"`
 			DiscountCode   string     `json:"discount_code"`
 			PointsToRedeem int        `json:"points_to_redeem"`
+			GiftWrap       bool       `json:"gift_wrap"`
+			GiftMessage    string     `json:"gift_message"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			errorResponse(w, "invalid request", 400)
@@ -886,6 +1000,13 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 		if len(req.Items) == 0 {
 			errorResponse(w, "items required", 400)
 			return
+		}
+		if len(req.GiftMessage) > 500 {
+			errorResponse(w, "gift message too long (max 500)", 400)
+			return
+		}
+		if !req.GiftWrap {
+			req.GiftMessage = ""
 		}
 
 		// Server-side price recompute: the client total is never trusted.
@@ -936,6 +1057,9 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 			currency = "USD"
 		}
 		total = round2(total)
+		if req.GiftWrap {
+			total = round2(total + GiftWrapFee)
+		}
 		if round2(req.Total) != total {
 			log.Printf("[ORDERS] client total %.2f != server-computed %.2f for user=%s (client total ignored)", req.Total, total, username)
 		}
@@ -1004,6 +1128,8 @@ func handleOrders(w http.ResponseWriter, r *http.Request) {
 			Username:       username,
 			StatusHistory:  []StatusEvent{{Status: "processing", At: now}},
 			PointsRedeemed: pointsRedeemed,
+			GiftWrap:       req.GiftWrap,
+			GiftMessage:    req.GiftMessage,
 		}
 		points := int(total)
 		pointsEarned = points
@@ -1051,6 +1177,42 @@ func handleOrderItem(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	orderID := parts[3]
+
+	// POST /api/orders/{id}/cancel: owner cancels within the window.
+	if r.Method == "POST" && len(parts) >= 5 && parts[4] == "cancel" {
+		store.mu.Lock()
+		var found *Order
+		for i := range store.Orders {
+			o := &store.Orders[i]
+			if o.ID != orderID || o.Username != username {
+				continue
+			}
+			if o.Status != "processing" {
+				errorResponse(w, "order can no longer be cancelled", 409)
+				store.mu.Unlock()
+				return
+			}
+			created, err := time.Parse(time.RFC3339, o.CreatedAt)
+			if err != nil || time.Since(created) > time.Duration(CancelWindowMinutes)*time.Minute {
+				errorResponse(w, "cancellation window has passed", 409)
+				store.mu.Unlock()
+				return
+			}
+			now := time.Now().Format(time.RFC3339)
+			o.Status = "cancelled"
+			o.StatusHistory = append(o.StatusHistory, StatusEvent{Status: "cancelled", At: now})
+			cp := *o
+			found = &cp
+			break
+		}
+		store.mu.Unlock()
+		if found == nil {
+			errorResponse(w, "order not found", 404)
+			return
+		}
+		jsonResponse(w, found, 200)
+		return
+	}
 
 	switch r.Method {
 	case "GET":
@@ -2219,6 +2381,611 @@ func handleUserActivity(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// --- RETURNS / RMA HANDLERS ---
+
+// handleReturns serves GET /api/returns (own returns; admins see all) and
+// POST /api/returns {order_id, reason}.
+func handleReturns(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	username := getSessionUsername(r)
+	if username == "" {
+		errorResponse(w, "unauthorized", 401)
+		return
+	}
+	isAdmin := isAdminUser(username)
+
+	switch r.Method {
+	case "GET":
+		store.mu.RLock()
+		returns := make([]ReturnRequest, 0)
+		for _, ret := range store.Returns {
+			if isAdmin || ret.Username == username {
+				returns = append(returns, ret)
+			}
+		}
+		store.mu.RUnlock()
+		jsonResponse(w, returns, 200)
+
+	case "POST":
+		var req struct {
+			OrderID string `json:"order_id"`
+			Reason  string `json:"reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errorResponse(w, "invalid request", 400)
+			return
+		}
+		if req.OrderID == "" || strings.TrimSpace(req.Reason) == "" {
+			errorResponse(w, "order_id and reason required", 400)
+			return
+		}
+		if len(req.Reason) > 500 {
+			errorResponse(w, "reason too long (max 500)", 400)
+			return
+		}
+
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		for i := range store.Returns {
+			if store.Returns[i].OrderID == req.OrderID && store.Returns[i].Username == username {
+				errorResponse(w, "return already requested for this order", 409)
+				return
+			}
+		}
+		var orderIdx = -1
+		for i := range store.Orders {
+			if store.Orders[i].ID == req.OrderID && store.Orders[i].Username == username {
+				orderIdx = i
+				break
+			}
+		}
+		if orderIdx < 0 {
+			errorResponse(w, "order not found", 404)
+			return
+		}
+		status := store.Orders[orderIdx].Status
+		if status != "delivered" && status != "in transit" && status != "shipped" {
+			errorResponse(w, "only shipped or delivered orders can be returned", 400)
+			return
+		}
+		id, err := randomToken(6)
+		if err != nil {
+			errorResponse(w, "could not generate return id", 500)
+			return
+		}
+		now := time.Now().Format(time.RFC3339)
+		ret := ReturnRequest{
+			ID:        "RET-" + id,
+			OrderID:   req.OrderID,
+			Username:  username,
+			Reason:    strings.TrimSpace(req.Reason),
+			Status:    "requested",
+			CreatedAt: now,
+			History:   []StatusEvent{{Status: "requested", At: now}},
+		}
+		store.Returns = append(store.Returns, ret)
+		jsonResponse(w, ret, 201)
+
+	default:
+		errorResponse(w, "method not allowed", 405)
+	}
+}
+
+// handleReturnItem serves PUT /api/returns/{id} (admin: approve, reject or
+// refund). Refunds credit the order total back as loyalty points.
+func handleReturnItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	username := getSessionUsername(r)
+	if username == "" {
+		errorResponse(w, "unauthorized", 401)
+		return
+	}
+	if !isAdminUser(username) {
+		errorResponse(w, "admin required", 403)
+		return
+	}
+	if r.Method != "PUT" {
+		errorResponse(w, "method not allowed", 405)
+		return
+	}
+	parts := strings.Split(r.URL.Path, "/")
+	if len(parts) < 4 {
+		errorResponse(w, "bad path", 400)
+		return
+	}
+	var req struct {
+		Status string `json:"status"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		errorResponse(w, "invalid request", 400)
+		return
+	}
+	valid := false
+	for _, s := range returnStatuses {
+		if s == req.Status {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		errorResponse(w, "invalid status", 400)
+		return
+	}
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for i := range store.Returns {
+		ret := &store.Returns[i]
+		if ret.ID != parts[3] {
+			continue
+		}
+		if ret.Status == "refunded" || ret.Status == "rejected" {
+			errorResponse(w, "return already closed", 409)
+			return
+		}
+		now := time.Now().Format(time.RFC3339)
+		ret.Status = req.Status
+		ret.UpdatedAt = now
+		ret.History = append(ret.History, StatusEvent{Status: req.Status, At: now})
+		if req.Status == "refunded" {
+			pts := 0
+			for _, o := range store.Orders {
+				if o.ID == ret.OrderID {
+					pts = int(o.Total) * PointsPerCurrencyUnit
+					break
+				}
+			}
+			ret.RefundedPts = pts
+			if store.Rewards[ret.Username] == nil {
+				store.Rewards[ret.Username] = &RewardData{Points: 0, Lifetime: 0, Redeemed: make(map[string]bool)}
+			}
+			store.Rewards[ret.Username].Points += pts
+		}
+		jsonResponse(w, ret, 200)
+		return
+	}
+	errorResponse(w, "return not found", 404)
+}
+
+// --- SUBSCRIPTION HANDLERS ---
+
+// handleSubscriptions serves GET /api/subscriptions (own) and POST
+// /api/subscriptions {product_id, quantity, cadence_days}.
+func handleSubscriptions(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	username := getSessionUsername(r)
+	if username == "" {
+		errorResponse(w, "unauthorized", 401)
+		return
+	}
+
+	switch r.Method {
+	case "GET":
+		store.mu.RLock()
+		subs := make([]Subscription, 0)
+		for _, s := range store.Subscriptions {
+			if s.Username == username {
+				subs = append(subs, s)
+			}
+		}
+		store.mu.RUnlock()
+		jsonResponse(w, subs, 200)
+
+	case "POST":
+		var req struct {
+			ProductID   int `json:"product_id"`
+			Quantity    int `json:"quantity"`
+			CadenceDays int `json:"cadence_days"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errorResponse(w, "invalid request", 400)
+			return
+		}
+		if req.Quantity < 1 {
+			req.Quantity = 1
+		}
+		if req.Quantity > 99 {
+			errorResponse(w, "quantity too high", 400)
+			return
+		}
+		validCadence := false
+		for _, c := range allowedCadences {
+			if c == req.CadenceDays {
+				validCadence = true
+				break
+			}
+		}
+		if !validCadence {
+			errorResponse(w, "cadence_days must be 30, 60 or 90", 400)
+			return
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		productExists := false
+		for _, p := range store.Products {
+			if p.ID == req.ProductID {
+				productExists = true
+				break
+			}
+		}
+		if !productExists {
+			errorResponse(w, "product not found", 404)
+			return
+		}
+		id, err := randomToken(6)
+		if err != nil {
+			errorResponse(w, "could not generate subscription id", 500)
+			return
+		}
+		sub := Subscription{
+			ID:          "SUB-" + id,
+			Username:    username,
+			ProductID:   req.ProductID,
+			Quantity:    req.Quantity,
+			CadenceDays: req.CadenceDays,
+			NextRunAt:   time.Now().Add(time.Duration(req.CadenceDays) * 24 * time.Hour).Format(time.RFC3339),
+			Active:      true,
+			CreatedAt:   time.Now().Format(time.RFC3339),
+		}
+		store.Subscriptions = append(store.Subscriptions, sub)
+		jsonResponse(w, sub, 201)
+
+	default:
+		errorResponse(w, "method not allowed", 405)
+	}
+}
+
+// handleSubscriptionItem serves DELETE /api/subscriptions/{id} (owner cancels).
+func handleSubscriptionItem(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	username := getSessionUsername(r)
+	if username == "" {
+		errorResponse(w, "unauthorized", 401)
+		return
+	}
+	if r.Method != "DELETE" {
+		errorResponse(w, "method not allowed", 405)
+		return
+	}
+	parts := strings.Split(r.URL.Path, "/")
+	if len(parts) < 4 {
+		errorResponse(w, "bad path", 400)
+		return
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	for i := range store.Subscriptions {
+		if store.Subscriptions[i].ID == parts[3] && store.Subscriptions[i].Username == username {
+			store.Subscriptions[i].Active = false
+			jsonResponse(w, map[string]string{"status": "cancelled"}, 200)
+			return
+		}
+	}
+	errorResponse(w, "subscription not found", 404)
+}
+
+// handleSubscriptionsRun serves POST /api/subscriptions/run: creates an order
+// for every active subscription that is due and advances its next run date.
+// In production a scheduler invokes this; it is also safe to call manually.
+func handleSubscriptionsRun(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	if r.Method != "POST" {
+		errorResponse(w, "method not allowed", 405)
+		return
+	}
+	now := time.Now()
+	created := 0
+
+	store.mu.Lock()
+	defer store.mu.Unlock()
+
+	priceByID := make(map[int]Product, len(store.Products))
+	for _, p := range store.Products {
+		priceByID[p.ID] = p
+	}
+	for si := range store.Subscriptions {
+		sub := &store.Subscriptions[si]
+		if !sub.Active {
+			continue
+		}
+		next, err := time.Parse(time.RFC3339, sub.NextRunAt)
+		if err != nil || next.After(now) {
+			continue
+		}
+		p, ok := priceByID[sub.ProductID]
+		if !ok {
+			continue
+		}
+		total := round2(p.Price * float64(sub.Quantity))
+		orderID, err := generateOrderID()
+		if err != nil {
+			continue
+		}
+		nowStr := now.Format(time.RFC3339)
+		order := Order{
+			ID:            orderID,
+			Items:         []CartItem{{ProductID: sub.ProductID, Quantity: sub.Quantity, Price: p.Price, Name: p.Name, Image: p.Image, Currency: p.Currency}},
+			Total:         total,
+			Currency:      p.Currency,
+			Status:        "processing",
+			CreatedAt:     nowStr,
+			Username:      sub.Username,
+			StatusHistory: []StatusEvent{{Status: "processing", At: nowStr}},
+		}
+		store.Orders = append(store.Orders, order)
+		pts := int(total)
+		if store.Rewards[sub.Username] == nil {
+			store.Rewards[sub.Username] = &RewardData{Points: 0, Lifetime: 0, Redeemed: make(map[string]bool)}
+		}
+		store.Rewards[sub.Username].Points += pts
+		store.Rewards[sub.Username].Lifetime += pts
+		sub.NextRunAt = next.Add(time.Duration(sub.CadenceDays) * 24 * time.Hour).Format(time.RFC3339)
+		sub.LastOrderID = orderID
+		created++
+	}
+	rebuildOrderIndex()
+	jsonResponse(w, map[string]int{"orders_created": created}, 200)
+}
+
+// --- PRICE ALERT HANDLERS ---
+
+// handlePriceAlerts serves GET /api/price-alerts (own alerts, annotated with
+// the current product price), POST /api/price-alerts {product_id, target} and
+// DELETE /api/price-alerts/{id}.
+func handlePriceAlerts(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	username := getSessionUsername(r)
+	if username == "" {
+		errorResponse(w, "unauthorized", 401)
+		return
+	}
+
+	parts := strings.Split(r.URL.Path, "/")
+	if r.Method == "DELETE" {
+		if len(parts) < 4 {
+			errorResponse(w, "bad path", 400)
+			return
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		for i := range store.PriceAlerts {
+			if store.PriceAlerts[i].ID == parts[3] && store.PriceAlerts[i].Username == username {
+				store.PriceAlerts = append(store.PriceAlerts[:i], store.PriceAlerts[i+1:]...)
+				jsonResponse(w, map[string]string{"status": "deleted"}, 200)
+				return
+			}
+		}
+		errorResponse(w, "alert not found", 404)
+		return
+	}
+
+	switch r.Method {
+	case "GET":
+		store.mu.RLock()
+		priceByID := make(map[int]float64, len(store.Products))
+		nameByID := make(map[int]string, len(store.Products))
+		for _, p := range store.Products {
+			priceByID[p.ID] = p.Price
+			nameByID[p.ID] = p.Name
+		}
+		type alertWithPrice struct {
+			PriceAlert
+			CurrentPrice float64 `json:"current_price"`
+			ProductName  string  `json:"product_name"`
+		}
+		alerts := make([]alertWithPrice, 0)
+		for _, a := range store.PriceAlerts {
+			if a.Username != username {
+				continue
+			}
+			awp := alertWithPrice{PriceAlert: a}
+			if price, ok := priceByID[a.ProductID]; ok {
+				awp.CurrentPrice = price
+				awp.Triggered = price <= a.Target
+			}
+			awp.ProductName = nameByID[a.ProductID]
+			alerts = append(alerts, awp)
+		}
+		store.mu.RUnlock()
+		jsonResponse(w, alerts, 200)
+
+	case "POST":
+		var req struct {
+			ProductID int     `json:"product_id"`
+			Target    float64 `json:"target"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errorResponse(w, "invalid request", 400)
+			return
+		}
+		if req.ProductID <= 0 || math.IsNaN(req.Target) || math.IsInf(req.Target, 0) || req.Target <= 0 {
+			errorResponse(w, "valid product_id and positive target required", 400)
+			return
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		productExists := false
+		for _, p := range store.Products {
+			if p.ID == req.ProductID {
+				productExists = true
+				break
+			}
+		}
+		if !productExists {
+			errorResponse(w, "product not found", 404)
+			return
+		}
+		for _, a := range store.PriceAlerts {
+			if a.Username == username && a.ProductID == req.ProductID {
+				errorResponse(w, "alert already exists for this product", 409)
+				return
+			}
+		}
+		id, err := randomToken(6)
+		if err != nil {
+			errorResponse(w, "could not generate alert id", 500)
+			return
+		}
+		alert := PriceAlert{
+			ID:        "ALR-" + id,
+			Username:  username,
+			ProductID: req.ProductID,
+			Target:    round2(req.Target),
+			CreatedAt: time.Now().Format(time.RFC3339),
+		}
+		store.PriceAlerts = append(store.PriceAlerts, alert)
+		jsonResponse(w, alert, 201)
+
+	default:
+		errorResponse(w, "method not allowed", 405)
+	}
+}
+
+// --- REFERRAL HANDLERS ---
+
+// handleReferrals serves GET /api/referrals (own code + bonus info).
+func handleReferrals(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	if r.Method != "GET" {
+		errorResponse(w, "method not allowed", 405)
+		return
+	}
+	username := getSessionUsername(r)
+	if username == "" {
+		errorResponse(w, "unauthorized", 401)
+		return
+	}
+	store.mu.RLock()
+	defer store.mu.RUnlock()
+	code := ""
+	referredBy := ""
+	for _, u := range store.Users {
+		if u.Username == username {
+			code = u.ReferralCode
+			referredBy = u.ReferredBy
+			break
+		}
+	}
+	jsonResponse(w, map[string]interface{}{
+		"referral_code": code,
+		"referred_by":   referredBy,
+		"bonus_points":  ReferralBonusPoints,
+		"per_party":     true,
+	}, 200)
+}
+
+// --- MINIGAME LEADERBOARD HANDLERS ---
+
+// handleMinigameScores serves POST /api/minigame/scores {blocks} (best score
+// per user is kept) and GET /api/minigame/leaderboard (global top 10).
+func handleMinigameScores(w http.ResponseWriter, r *http.Request) {
+	if r.Method == "OPTIONS" {
+		getCors(w, r)
+		return
+	}
+	getCors(w, r)
+	// Reading the leaderboard is public; submitting scores needs a session.
+	username := ""
+	if r.Method != "GET" {
+		username = getSessionUsername(r)
+		if username == "" {
+			errorResponse(w, "unauthorized", 401)
+			return
+		}
+	}
+
+	switch r.Method {
+	case "POST":
+		var req struct {
+			Blocks int `json:"blocks"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			errorResponse(w, "invalid request", 400)
+			return
+		}
+		if req.Blocks < 0 || req.Blocks > 1000000 {
+			errorResponse(w, "invalid blocks value", 400)
+			return
+		}
+		store.mu.Lock()
+		defer store.mu.Unlock()
+		best := -1
+		for _, s := range store.MinigameScores {
+			if s.Username == username && s.Blocks > best {
+				best = s.Blocks
+			}
+		}
+		if req.Blocks <= best {
+			jsonResponse(w, map[string]interface{}{"best": best, "improved": false}, 200)
+			return
+		}
+		store.MinigameScores = append(store.MinigameScores, MinigameScore{
+			Username:  username,
+			Blocks:    req.Blocks,
+			CreatedAt: time.Now().Format(time.RFC3339),
+		})
+		jsonResponse(w, map[string]interface{}{"best": req.Blocks, "improved": true}, 200)
+
+	case "GET":
+		store.mu.RLock()
+		bestBy := make(map[string]int)
+		for _, s := range store.MinigameScores {
+			if s.Blocks > bestBy[s.Username] {
+				bestBy[s.Username] = s.Blocks
+			}
+		}
+		type entry struct {
+			Rank     int    `json:"rank"`
+			Username string `json:"username"`
+			Blocks   int    `json:"blocks"`
+		}
+		entries := make([]entry, 0, len(bestBy))
+		for u, b := range bestBy {
+			entries = append(entries, entry{Username: u, Blocks: b})
+		}
+		store.mu.RUnlock()
+		sort.Slice(entries, func(i, j int) bool { return entries[i].Blocks > entries[j].Blocks })
+		if len(entries) > 10 {
+			entries = entries[:10]
+		}
+		for i := range entries {
+			entries[i].Rank = i + 1
+		}
+		jsonResponse(w, entries, 200)
+
+	default:
+		errorResponse(w, "method not allowed", 405)
+	}
+}
+
 // --- ROUTING ---
 
 // csrfMiddleware protects the cookie-authenticated API from cross-site
@@ -2555,6 +3322,26 @@ func main() {
 
 	// Inventory
 	mux.HandleFunc("/api/inventory", handleInventory)
+
+	// Returns / RMA
+	mux.HandleFunc("/api/returns", handleReturns)
+	mux.HandleFunc("/api/returns/", handleReturnItem)
+
+	// Subscriptions
+	mux.HandleFunc("/api/subscriptions", handleSubscriptions)
+	mux.HandleFunc("/api/subscriptions/", handleSubscriptionItem)
+	mux.HandleFunc("/api/subscriptions/run", handleSubscriptionsRun)
+
+	// Price alerts
+	mux.HandleFunc("/api/price-alerts", handlePriceAlerts)
+	mux.HandleFunc("/api/price-alerts/", handlePriceAlerts)
+
+	// Referrals
+	mux.HandleFunc("/api/referrals", handleReferrals)
+
+	// Minigame leaderboard
+	mux.HandleFunc("/api/minigame/scores", handleMinigameScores)
+	mux.HandleFunc("/api/minigame/leaderboard", handleMinigameScores)
 
 	slog.Info("Go backend starting", "addr", ":3003", "go_version", runtime.Version())
 	server := &http.Server{

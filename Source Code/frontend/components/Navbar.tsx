@@ -16,6 +16,7 @@ import { useRewards } from "@/context/RewardsContext";
 import { useThemeCustomizer } from "@/context/ThemeCustomizerContext";
 import { useThemeMode } from "@/context/ThemeModeContext";
 import { useGlitch } from "@/components/GlitchMode";
+import { useCurrency, FX_RATES } from "@/context/CurrencyContext";
 import translations from "@/data/navbar-translate.json";
 
 const RewardsDashboard = lazy(() => import("./RewardsDashboard"));
@@ -45,6 +46,7 @@ export default function Navbar() {
   const pathname = usePathname();
   const { itemCount } = useCart();
   const { language, setLanguage, isRTL } = useLanguage();
+  const { currency, setCurrency } = useCurrency();
   const { search, setSearch } = useSearch();
   const { points } = useRewards();
   const { toggleCustomizer, designSystem } = useThemeCustomizer();
@@ -256,6 +258,24 @@ export default function Navbar() {
             {languages.items.map((item) => (
               <option key={item.value} value={item.value}>
                 {item.label}
+              </option>
+            ))}
+          </select>
+
+          <select
+            value={currency}
+            onChange={(e) => setCurrency(e.target.value as keyof typeof FX_RATES)}
+            aria-label="Currency"
+            style={{
+              fontSize: "14px",
+              padding: "6px 12px",
+              borderRadius: "4px",
+              border: "1px solid #d4d4d8",
+            }}
+          >
+            {Object.keys(FX_RATES).map((code) => (
+              <option key={code} value={code}>
+                {code}
               </option>
             ))}
           </select>
@@ -519,6 +539,18 @@ export default function Navbar() {
           {languages.items.map((item) => (
             <option key={item.value} value={item.value}>
               {item.label}
+            </option>
+          ))}
+        </select>
+
+        <select
+          value={currency}
+          onChange={(e) => setCurrency(e.target.value as keyof typeof FX_RATES)}
+          aria-label="Currency"
+        >
+          {Object.keys(FX_RATES).map((code) => (
+            <option key={code} value={code}>
+              {code}
             </option>
           ))}
         </select>

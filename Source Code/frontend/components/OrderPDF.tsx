@@ -17,9 +17,19 @@ interface Order {
   currency: string;
   date: string;
   user: string;
+  giftWrap?: boolean;
+  giftMessage?: string;
 }
 
 type Lang = "en" | "ar" | "ru" | "fr" | "es" | "de" | "zh" | "ja" | "pt" | "hi";
+
+// Gift label (English only: the gift copy of the invoice is a packing slip
+// for the recipient, who may not read the shopper's language).
+const GIFT_LABELS = {
+  giftFor: "A GIFT FOR YOU",
+  giftNote: "A note from your gift-giver:",
+  pricesHidden: "Prices have been hidden on this gift copy.",
+};
 
 // Invoice vocabulary for all 10 supported shop languages. Arabic renders RTL.
 const INVOICE_LABELS: Record<Lang, {
@@ -70,15 +80,19 @@ function generateInvoiceHTML(order: Order, lang: Lang, accent: string): string {
   const alignEnd = rtl ? "left" : "right";
 
   const orderShort = escapeHtml(order.id.slice(-8));
+  const isGift = !!order.giftWrap;
   const itemsHTML = order.items
     .map((item) => {
       const subtotal = (item.price * item.quantity).toFixed(2);
+      const priceCells = isGift
+        ? ""
+        : `
+          <td style="padding:10px 12px;border-bottom:1px solid #eee;text-align:${alignEnd};">${item.price.toFixed(2)} ${escapeHtml(item.currency)}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #eee;text-align:${alignEnd};">${subtotal} ${escapeHtml(item.currency)}</td>`;
       return `
         <tr>
           <td style="padding:10px 12px;border-bottom:1px solid #eee;text-align:${textAlign};">${escapeHtml(item.title)}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #eee;text-align:center;">${item.quantity}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #eee;text-align:${alignEnd};">${item.price.toFixed(2)} ${escapeHtml(item.currency)}</td>
-          <td style="padding:10px 12px;border-bottom:1px solid #eee;text-align:${alignEnd};">${subtotal} ${escapeHtml(item.currency)}</td>
+          <td style="padding:10px 12px;border-bottom:1px solid #eee;text-align:center;">${item.quantity}</td>${priceCells}
         </tr>`;
     })
     .join("");
@@ -102,7 +116,9 @@ function generateInvoiceHTML(order: Order, lang: Lang, accent: string): string {
         <h1 style="margin:0;font-size:24px;font-weight:700;color:${accent};">${escapeHtml(labels.accentName)}</h1>
       </div>
       <div style="text-align:${alignEnd};">
-        <h2 style="margin:0;font-size:28px;font-weight:700;color:#333;letter-spacing:2px;">${escapeHtml(labels.invoice)}</h2>
+        ${isGift
+          ? `<h2 style="margin:0;font-size:26px;font-weight:700;color:${accent};letter-spacing:3px;">${escapeHtml(GIFT_LABELS.giftFor)}</h2>`
+          : `<h2 style="margin:0;font-size:28px;font-weight:700;color:#333;letter-spacing:2px;">${escapeHtml(labels.invoice)}</h2>`}
       </div>
     </div>
 
@@ -124,23 +140,33 @@ function generateInvoiceHTML(order: Order, lang: Lang, accent: string): string {
         <tr style="background:#f7f7f9;">
           <th style="padding:10px 12px;text-align:${textAlign};font-size:13px;text-transform:uppercase;letter-spacing:1px;color:#888;border-bottom:2px solid #ddd;">${escapeHtml(labels.item)}</th>
           <th style="padding:10px 12px;text-align:center;font-size:13px;text-transform:uppercase;letter-spacing:1px;color:#888;border-bottom:2px solid #ddd;">${escapeHtml(labels.qty)}</th>
+          ${isGift ? "" : `
           <th style="padding:10px 12px;text-align:${alignEnd};font-size:13px;text-transform:uppercase;letter-spacing:1px;color:#888;border-bottom:2px solid #ddd;">${escapeHtml(labels.price)}</th>
-          <th style="padding:10px 12px;text-align:${alignEnd};font-size:13px;text-transform:uppercase;letter-spacing:1px;color:#888;border-bottom:2px solid #ddd;">${escapeHtml(labels.subtotal)}</th>
+          <th style="padding:10px 12px;text-align:${alignEnd};font-size:13px;text-transform:uppercase;letter-spacing:1px;color:#888;border-bottom:2px solid #ddd;">${escapeHtml(labels.subtotal)}</th>`}
         </tr>
       </thead>
       <tbody>
         ${itemsHTML}
       </tbody>
+      ${isGift ? "" : `
       <tfoot>
         <tr>
           <td colspan="3" style="padding:14px 12px;text-align:${alignEnd};font-size:16px;font-weight:700;color:#333;border-top:2px solid #333;">${escapeHtml(labels.total)}</td>
           <td style="padding:14px 12px;text-align:${alignEnd};font-size:16px;font-weight:700;color:${accent};border-top:2px solid #333;">${order.total.toFixed(2)} ${escapeHtml(order.currency)}</td>
         </tr>
-      </tfoot>
+      </tfoot>`}
     </table>
 
+    ${isGift ? `
+    <div style="margin-top:8px;padding:16px;background:#f7f7f9;border:1px solid #e0e0e0;border-radius:4px;">
+      ${order.giftMessage ? `
+      <p style="margin:0 0 8px 0;font-size:13px;color:#888;text-transform:uppercase;letter-spacing:1px;">${escapeHtml(GIFT_LABELS.giftNote)}</p>
+      <p style="margin:0;font-size:15px;color:#333;white-space:pre-wrap;">${escapeHtml(order.giftMessage)}</p>` : ""}
+      <p style="margin:${order.giftMessage ? "12px" : "0"} 0 0 0;font-size:13px;color:#888;font-style:italic;">${escapeHtml(GIFT_LABELS.pricesHidden)}</p>
+    </div>` : ""}
+
     <div style="margin-top:32px;padding-top:20px;border-top:1px solid #eee;text-align:center;">
-      <p style="margin:0;font-size:15px;color:#888;">${escapeHtml(labels.thanks)}</p>
+      <p style="margin:0;font-size:15px;color:#888;">${escapeHtml(isGift ? GIFT_LABELS.giftFor : labels.thanks)}</p>
     </div>
   </div>
 

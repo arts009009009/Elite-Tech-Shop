@@ -1,6 +1,8 @@
 "use client";
-import { createContext, useState, useCallback, useEffect, useMemo, useRef } from "react";
+import { createContext, useState, useCallback, useEffect, useMemo } from "react";
 import type { ReactNode } from "react";
+import { useUser } from "@/context/UserContext";
+import { goFetch } from "@/lib/goFetch";
 
 type ReferralState = {
   myCode: string;
@@ -13,23 +15,14 @@ type ReferralState = {
 
 export const ReferralContext = createContext<ReferralState | null>(null);
 
-function generateUniqueCode(): string {
-  const chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-  let code = "ET-";
-  for (let i = 0; i < 6; i++) {
-    code += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return code;
-}
-
-const REFERRAL_CODE_RE = /^ET-[A-Z0-9]{6}$/;
-
 type StoredReferralState = { myCode: string; referralCount: number; referredBy: string | null };
 
 export function ReferralProvider({ children }: { children: ReactNode }) {
-  // Default-init (SSR-safe); hydrated from localStorage after mount.
+  // Default-init (SSR-safe); hydrated from localStorage, then replaced by the
+  // server value once /api/referrals responds (the server is the source of
+  // truth: codes are issued with the account and cannot change).
   const [state, setState] = useState<StoredReferralState>({ myCode: "", referralCount: 0, referredBy: null });
-  const hydratedRef = useRef(false);
+  const { user, isAuthenticated } = useUser();
   const { myCode, referralCount, referredBy } = state;
 
   useEffect(() => {
@@ -44,42 +37,66 @@ export function ReferralProvider({ children }: { children: ReactNode }) {
         });
       }
     } catch {}
-    hydratedRef.current = true;
   }, []);
 
+  // Server sync: codes and referred-by live on the Go backend now.
   useEffect(() => {
-    // Don't persist until after hydration, or the mount-pass default would
-    // wipe any previously saved state.
-    if (!hydratedRef.current) return;
+    if (!isAuthenticated) return;
+    let cancelled = false;
+    goFetch("/api/referrals")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { referral_code?: string; referred_by?: string } | null) => {
+        if (cancelled || !data) return;
+        setState((prev) => ({
+          ...prev,
+          myCode: data.referral_code || prev.myCode,
+          referredBy: data.referred_by || null,
+        }));
+      })
+      .catch(() => {});
+    return () => { cancelled = true; };
+  }, [isAuthenticated, user?.username]);
+
+  useEffect(() => {
     try { localStorage.setItem("referral_data", JSON.stringify(state)); } catch {}
   }, [state]);
 
   const generateCode = useCallback(() => {
+    // Codes are issued automatically with the account; re-sync from the
+    // server in case the local copy is stale.
     if (myCode) {
       window.dispatchEvent(new CustomEvent("notify", { detail: "You already have a referral code." }));
       return;
     }
-    const code = generateUniqueCode();
-    setState((prev) => ({ ...prev, myCode: code }));
-    window.dispatchEvent(new CustomEvent("notify", { detail: "Referral code generated!" }));
+    goFetch("/api/referrals")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data: { referral_code?: string } | null) => {
+        if (data?.referral_code) {
+          setState((prev) => ({ ...prev, myCode: data.referral_code! }));
+          window.dispatchEvent(new CustomEvent("notify", { detail: "Referral code ready!" }));
+        } else {
+          window.dispatchEvent(new CustomEvent("notify", { detail: "Sign in to get a referral code." }));
+        }
+      })
+      .catch(() => {
+        window.dispatchEvent(new CustomEvent("notify", { detail: "Could not reach the server for your referral code." }));
+      });
   }, [myCode]);
 
   const applyCode = useCallback(async (code: string): Promise<boolean> => {
     const normalized = code.trim().toUpperCase();
-    if (!REFERRAL_CODE_RE.test(normalized)) {
-      window.dispatchEvent(new CustomEvent("notify", { detail: "Invalid referral code format." }));
+    if (!normalized) {
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Enter a referral code first." }));
       return false;
     }
     if (normalized === myCode) {
       window.dispatchEvent(new CustomEvent("notify", { detail: "You cannot use your own referral code." }));
       return false;
     }
-    // Referral bonuses are a client-side demo feature: there is no referral
-    // API on the backend, so we no longer pretend to validate remotely.
-    setState((prev) => ({ ...prev, referralCount: prev.referralCount + 1, referredBy: normalized }));
-    window.dispatchEvent(new CustomEvent("notify", { detail: "Referral code applied! +100 points" }));
-    window.dispatchEvent(new CustomEvent("add-reward-points", { detail: 100 }));
-    return true;
+    // The Go backend honors referral codes only at sign-up (both parties get
+    // bonus points then), so there is nothing to apply post-signup.
+    window.dispatchEvent(new CustomEvent("notify", { detail: "Referral codes are applied when creating an account via a referral link." }));
+    return false;
   }, [myCode]);
 
   const getShareUrl = useCallback((): string => {

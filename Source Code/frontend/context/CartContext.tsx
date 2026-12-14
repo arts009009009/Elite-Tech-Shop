@@ -6,7 +6,7 @@ import { addToCart as serverAddToCart, removeFromCart as serverRemoveFromCart, u
 
 export type Product = { id: number; title: string; price: number; currency: string; category?: string; description?: string; image?: string };
 export type CartItem = Product & { quantity: number };
-export type Order = { id: string; items: CartItem[]; total: number; currency: string; date: string; user: string; status?: string; discountCode?: string; statusHistory?: { status: string; at: string }[]; pointsRedeemed?: number; pointsEarned?: number };
+export type Order = { id: string; items: CartItem[]; total: number; currency: string; date: string; user: string; status?: string; discountCode?: string; statusHistory?: { status: string; at: string }[]; pointsRedeemed?: number; pointsEarned?: number; giftWrap?: boolean; giftMessage?: string };
 
 export type PlaceOrderResult = { success: boolean; order?: Order; error?: string };
 
@@ -30,6 +30,8 @@ type BackendOrder = {
   status_history?: Array<{ status?: string; at?: string }>;
   points_redeemed?: number;
   points_earned?: number;
+  gift_wrap?: boolean;
+  gift_message?: string;
 };
 
 function normalizeCartItem(item: NonNullable<BackendOrder["items"]>[number]): CartItem | null {
@@ -74,6 +76,8 @@ export function normalizeOrder(raw: unknown): Order | null {
       : undefined,
     pointsRedeemed: Number.isFinite(o.points_redeemed) ? o.points_redeemed : undefined,
     pointsEarned: Number.isFinite(o.points_earned) ? o.points_earned : undefined,
+    giftWrap: o.gift_wrap === true,
+    giftMessage: typeof o.gift_message === "string" ? o.gift_message : undefined,
   };
 }
 
@@ -88,10 +92,11 @@ type CartContextType = {
   discountCode: string | null;
   removeDiscount: () => void;
   orders: Order[];
-  placeOrder: (username: string | null, discountCode?: string, pointsToRedeem?: number) => Promise<PlaceOrderResult>;
+  placeOrder: (username: string | null, discountCode?: string, pointsToRedeem?: number, giftOptions?: { giftWrap: boolean; giftMessage?: string }) => Promise<PlaceOrderResult>;
   loadOrdersForUser: (username: string | null) => void;
   clearAllOrders: () => void;
   removeOrder: (orderId: string) => void;
+  cancelOrder: (orderId: string) => Promise<boolean>;
   markOrderPaid: (orderId: string, paymentId: string) => void;
   cartTotal: number;
   itemCount: number;
@@ -203,7 +208,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
     }
   }, []);
 
-  const placeOrder = useCallback(async (username: string | null, orderDiscountCode?: string, pointsToRedeem?: number): Promise<PlaceOrderResult> => {
+  const placeOrder = useCallback(async (username: string | null, orderDiscountCode?: string, pointsToRedeem?: number, giftOptions?: { giftWrap: boolean; giftMessage?: string }): Promise<PlaceOrderResult> => {
     if (cart.length === 0) {
       return { success: false, error: "Your cart is empty." };
     }
@@ -227,6 +232,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
           total: +total.toFixed(2),
           ...(orderDiscountCode ? { discount_code: orderDiscountCode } : {}),
           ...(pointsToRedeem && pointsToRedeem > 0 ? { points_to_redeem: Math.trunc(pointsToRedeem) } : {}),
+          ...(giftOptions?.giftWrap ? { gift_wrap: true, gift_message: giftOptions.giftMessage || "" } : {}),
         }),
       });
       const data = await res.json().catch(() => ({}));
@@ -263,6 +269,26 @@ export function CartProvider({ children }: { children: ReactNode }) {
     try { await goFetch(`/api/orders/${encodeURIComponent(orderId)}`, { method: "DELETE" }); } catch {}
   }, []);
 
+  const cancelOrder = useCallback(async (orderId: string): Promise<boolean> => {
+    try {
+      const res = await goFetch(`/api/orders/${encodeURIComponent(orderId)}/cancel`, { method: "POST" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        window.dispatchEvent(new CustomEvent("notify", { detail: (data as { error?: string }).error || "Failed to cancel order." }));
+        return false;
+      }
+      const updated = normalizeOrder(data);
+      if (updated) {
+        setOrders(prev => prev.map(o => o.id === orderId ? updated : o));
+      }
+      window.dispatchEvent(new CustomEvent("notify", { detail: `Order ${orderId} cancelled.` }));
+      return true;
+    } catch {
+      window.dispatchEvent(new CustomEvent("notify", { detail: "Failed to cancel order." }));
+      return false;
+    }
+  }, []);
+
   const markOrderPaid = useCallback((orderId: string, paymentId: string) => {
     setOrders(prev => prev.map(o => o.id === orderId ? { ...o, status: "paid" } : o));
     void paymentId;
@@ -271,8 +297,8 @@ export function CartProvider({ children }: { children: ReactNode }) {
   const value = useMemo(() => ({
     cart, addToCart, removeFromCart, updateQuantity, clearCart, resetCart, applyDiscount,
     discountCode, removeDiscount,
-    orders, placeOrder, loadOrdersForUser, clearAllOrders, removeOrder, markOrderPaid, cartTotal, itemCount,
-  }), [cart, addToCart, removeFromCart, updateQuantity, clearCart, resetCart, applyDiscount, discountCode, removeDiscount, orders, placeOrder, loadOrdersForUser, clearAllOrders, removeOrder, markOrderPaid, cartTotal, itemCount]);
+    orders, placeOrder, loadOrdersForUser, clearAllOrders, removeOrder, cancelOrder, markOrderPaid, cartTotal, itemCount,
+  }), [cart, addToCart, removeFromCart, updateQuantity, clearCart, resetCart, applyDiscount, discountCode, removeDiscount, orders, placeOrder, loadOrdersForUser, clearAllOrders, removeOrder, cancelOrder, markOrderPaid, cartTotal, itemCount]);
 
   return <CartContext.Provider value={value}>{children}</CartContext.Provider>;
 }
@@ -294,6 +320,7 @@ const FALLBACK_CART_CONTEXT: CartContextType = {
   loadOrdersForUser: () => {},
   clearAllOrders: () => {},
   removeOrder: () => {},
+  cancelOrder: async () => false,
   markOrderPaid: () => {},
   cartTotal: 0,
   itemCount: 0,

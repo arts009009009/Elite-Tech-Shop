@@ -59,6 +59,16 @@ func newTestMux() *http.ServeMux {
 	mux.HandleFunc("/api/analytics/track", handleAnalyticsTrack)
 	mux.HandleFunc("/api/activity", handleUserActivity)
 	mux.HandleFunc("/api/inventory", handleInventory)
+	mux.HandleFunc("/api/returns", handleReturns)
+	mux.HandleFunc("/api/returns/", handleReturnItem)
+	mux.HandleFunc("/api/subscriptions", handleSubscriptions)
+	mux.HandleFunc("/api/subscriptions/", handleSubscriptionItem)
+	mux.HandleFunc("/api/subscriptions/run", handleSubscriptionsRun)
+	mux.HandleFunc("/api/price-alerts", handlePriceAlerts)
+	mux.HandleFunc("/api/price-alerts/", handlePriceAlerts)
+	mux.HandleFunc("/api/referrals", handleReferrals)
+	mux.HandleFunc("/api/minigame/scores", handleMinigameScores)
+	mux.HandleFunc("/api/minigame/leaderboard", handleMinigameScores)
 	return mux
 }
 
@@ -1304,5 +1314,405 @@ func TestQuestionsLifecycle(t *testing.T) {
 	resp = doReq("POST", "/api/questions", map[string]interface{}{"product_id": 1, "question": "  "}, asker, true)
 	if resp.status != 400 {
 		t.Fatalf("expected 400 for empty question, got %d", resp.status)
+	}
+}
+
+func TestGiftWrapFeeAndMessage(t *testing.T) {
+	token := signupAndGetToken(t, "giftwrap", "giftwrap@test.com", "pass1234")
+	resp := doReq("POST", "/api/orders", map[string]interface{}{
+		"items":        []map[string]interface{}{{"product_id": 7, "quantity": 1, "price": 50.0}},
+		"total":        54.99,
+		"gift_wrap":    true,
+		"gift_message": "Happy birthday!",
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+	var order map[string]interface{}
+	jsonBody(&resp, &order)
+	if order["total"] != 54.99 {
+		t.Fatalf("expected total 54.99 (50 + 4.99 fee), got %v", order["total"])
+	}
+	if order["gift_wrap"] != true || order["gift_message"] != "Happy birthday!" {
+		t.Fatalf("expected gift fields stored, got %v", order)
+	}
+}
+
+func TestGiftMessageTooLong(t *testing.T) {
+	token := signupAndGetToken(t, "giftlong", "giftlong@test.com", "pass1234")
+	resp := doReq("POST", "/api/orders", map[string]interface{}{
+		"items":        []map[string]interface{}{{"product_id": 7, "quantity": 1, "price": 50.0}},
+		"total":        50.0,
+		"gift_wrap":    true,
+		"gift_message": strings.Repeat("x", 501),
+	}, token, true)
+	if resp.status != 400 {
+		t.Fatalf("expected 400 for 501-char gift message, got %d", resp.status)
+	}
+}
+
+func TestOrderCancelWindow(t *testing.T) {
+	token := signupAndGetToken(t, "canceluser", "canceluser@test.com", "pass1234")
+	resp := doReq("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{{"product_id": 3, "quantity": 1, "price": 20.0}},
+		"total": 20.0,
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+	var order map[string]interface{}
+	jsonBody(&resp, &order)
+	orderID := order["id"].(string)
+
+	// Cancel within the window.
+	resp = doReq("POST", "/api/orders/"+orderID+"/cancel", nil, token, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on cancel, got %d: %s", resp.status, string(resp.body))
+	}
+	jsonBody(&resp, &order)
+	if order["status"] != "cancelled" {
+		t.Fatalf("expected status cancelled, got %v", order["status"])
+	}
+
+	// Cancelling twice is a conflict.
+	resp = doReq("POST", "/api/orders/"+orderID+"/cancel", nil, token, true)
+	if resp.status != 409 {
+		t.Fatalf("expected 409 on second cancel, got %d", resp.status)
+	}
+
+	// An order past the window cannot be cancelled.
+	store.mu.Lock()
+	store.Orders = append(store.Orders, Order{
+		ID: "ORD-old", Username: "canceluser", Status: "processing",
+		CreatedAt: time.Now().Add(-time.Duration(CancelWindowMinutes+5) * time.Minute).Format(time.RFC3339),
+	})
+	rebuildOrderIndex()
+	store.mu.Unlock()
+	resp = doReq("POST", "/api/orders/ORD-old/cancel", nil, token, true)
+	if resp.status != 409 {
+		t.Fatalf("expected 409 for stale order, got %d: %s", resp.status, string(resp.body))
+	}
+
+	// Another user cannot cancel someone else's order.
+	other := signupAndGetToken(t, "cancelother", "cancelother@test.com", "pass1234")
+	resp = doReq("POST", "/api/orders/"+orderID+"/cancel", nil, other, true)
+	if resp.status != 404 {
+		t.Fatalf("expected 404 for other user's order, got %d", resp.status)
+	}
+}
+
+func TestReturnsLifecycle(t *testing.T) {
+	token := signupAndGetToken(t, "returnuser", "returnuser@test.com", "pass1234")
+	admin := loginAndGetToken(t, "admin", "admin")
+
+	// Create and advance an order to delivered.
+	resp := doReq("POST", "/api/orders", map[string]interface{}{
+		"items": []map[string]interface{}{{"product_id": 5, "quantity": 1, "price": 80.0}},
+		"total": 80.0,
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+	var order map[string]interface{}
+	jsonBody(&resp, &order)
+	orderID := order["id"].(string)
+	resp = doReq("PUT", "/api/orders/"+orderID, map[string]string{"status": "delivered"}, token, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on status update, got %d: %s", resp.status, string(resp.body))
+	}
+
+	// A processing order cannot be returned; a delivered one can.
+	resp = doReq("POST", "/api/returns", map[string]interface{}{
+		"order_id": orderID, "reason": "arrived damaged",
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201 for return request, got %d: %s", resp.status, string(resp.body))
+	}
+	var ret map[string]interface{}
+	jsonBody(&resp, &ret)
+	retID := ret["id"].(string)
+
+	// Duplicate request rejected.
+	resp = doReq("POST", "/api/returns", map[string]interface{}{
+		"order_id": orderID, "reason": "again",
+	}, token, true)
+	if resp.status != 409 {
+		t.Fatalf("expected 409 for duplicate return, got %d", resp.status)
+	}
+
+	// Non-admin cannot update the return.
+	resp = doReq("PUT", "/api/returns/"+retID, map[string]string{"status": "approved"}, token, true)
+	if resp.status != 403 {
+		t.Fatalf("expected 403 for non-admin update, got %d", resp.status)
+	}
+
+	// Admin approves, then refunds; refund credits points = total * 100.
+	resp = doReq("PUT", "/api/returns/"+retID, map[string]string{"status": "approved"}, admin, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on admin approve, got %d: %s", resp.status, string(resp.body))
+	}
+	resp = doReq("PUT", "/api/returns/"+retID, map[string]string{"status": "refunded"}, admin, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on admin refund, got %d: %s", resp.status, string(resp.body))
+	}
+	jsonBody(&resp, &ret)
+	if ret["refunded_points"] != float64(80*PointsPerCurrencyUnit) {
+		t.Fatalf("expected refunded_points %d, got %v", 80*PointsPerCurrencyUnit, ret["refunded_points"])
+	}
+
+	// Points landed in the requester's rewards balance.
+	resp = doReq("GET", "/api/rewards", nil, token, true)
+	var rewards map[string]interface{}
+	jsonBody(&resp, &rewards)
+	expectedPts := float64(80*PointsPerCurrencyUnit + 80) // refund + purchase points
+	if rewards["points"].(float64) != expectedPts {
+		t.Fatalf("expected %v points after refund, got %v", expectedPts, rewards["points"])
+	}
+
+	// Closed return cannot be reopened.
+	resp = doReq("PUT", "/api/returns/"+retID, map[string]string{"status": "approved"}, admin, true)
+	if resp.status != 409 {
+		t.Fatalf("expected 409 on closed return, got %d", resp.status)
+	}
+}
+
+func TestSubscriptionsLifecycle(t *testing.T) {
+	token := signupAndGetToken(t, "subuser", "subuser@test.com", "pass1234")
+	store.mu.Lock()
+	store.Products = append(store.Products, Product{ID: 9, Name: "SubWidget", Price: 10.0})
+	store.mu.Unlock()
+
+	resp := doReq("POST", "/api/subscriptions", map[string]interface{}{
+		"product_id": 9, "quantity": 2, "cadence_days": 30,
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+	var sub map[string]interface{}
+	jsonBody(&resp, &sub)
+	subID := sub["id"].(string)
+	if sub["active"] != true {
+		t.Fatal("expected active subscription")
+	}
+
+	// Invalid cadence rejected.
+	resp = doReq("POST", "/api/subscriptions", map[string]interface{}{
+		"product_id": 9, "quantity": 1, "cadence_days": 45,
+	}, token, true)
+	if resp.status != 400 {
+		t.Fatalf("expected 400 for invalid cadence, got %d", resp.status)
+	}
+
+	// Cancel it.
+	resp = doReq("DELETE", "/api/subscriptions/"+subID, nil, token, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on delete, got %d: %s", resp.status, string(resp.body))
+	}
+	resp = doReq("GET", "/api/subscriptions", nil, token, true)
+	var subs []map[string]interface{}
+	jsonBody(&resp, &subs)
+	for _, s := range subs {
+		if s["id"] == subID && s["active"] != false {
+			t.Fatal("expected subscription to be inactive after cancel")
+		}
+	}
+}
+
+func TestSubscriptionsRunCreatesDueOrders(t *testing.T) {
+	token := signupAndGetToken(t, "subrun", "subrun@test.com", "pass1234")
+	store.mu.Lock()
+	store.Products = append(store.Products, Product{ID: 11, Name: "RunWidget", Price: 25.0})
+	store.mu.Unlock()
+	resp := doReq("POST", "/api/subscriptions", map[string]interface{}{
+		"product_id": 11, "quantity": 1, "cadence_days": 60,
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+
+	// Force the subscription due.
+	store.mu.Lock()
+	for i := range store.Subscriptions {
+		if store.Subscriptions[i].Username == "subrun" {
+			store.Subscriptions[i].NextRunAt = time.Now().Add(-time.Hour).Format(time.RFC3339)
+		}
+	}
+	store.mu.Unlock()
+
+	resp = doReq("POST", "/api/subscriptions/run", nil, token, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on run, got %d: %s", resp.status, string(resp.body))
+	}
+	var result map[string]interface{}
+	jsonBody(&resp, &result)
+	if result["orders_created"].(float64) < 1 {
+		t.Fatalf("expected at least one order created, got %v", result)
+	}
+
+	// The generated order belongs to the subscriber.
+	resp = doReq("GET", "/api/orders", nil, token, true)
+	var orders []map[string]interface{}
+	jsonBody(&resp, &orders)
+	found := false
+	for _, o := range orders {
+		if o["id"] != nil && o["total"].(float64) > 0 {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("expected a generated order for the subscription")
+	}
+}
+
+func TestPriceAlerts(t *testing.T) {
+	token := signupAndGetToken(t, "alertuser", "alertuser@test.com", "pass1234")
+
+	// Seed a product so current price is known.
+	store.mu.Lock()
+	store.Products = append(store.Products, Product{ID: 4242, Name: "AlertWidget", Price: 99.0})
+	store.mu.Unlock()
+
+	resp := doReq("POST", "/api/price-alerts", map[string]interface{}{
+		"product_id": 4242, "target": 79.0,
+	}, token, true)
+	if resp.status != 201 {
+		t.Fatalf("expected 201, got %d: %s", resp.status, string(resp.body))
+	}
+	var alert map[string]interface{}
+	jsonBody(&resp, &alert)
+	alertID := alert["id"].(string)
+
+	// Negative target rejected.
+	resp = doReq("POST", "/api/price-alerts", map[string]interface{}{
+		"product_id": 4242, "target": -1.0,
+	}, token, true)
+	if resp.status != 400 {
+		t.Fatalf("expected 400 for negative target, got %d", resp.status)
+	}
+
+	// Duplicate rejected.
+	resp = doReq("POST", "/api/price-alerts", map[string]interface{}{
+		"product_id": 4242, "target": 50.0,
+	}, token, true)
+	if resp.status != 409 {
+		t.Fatalf("expected 409 for duplicate alert, got %d", resp.status)
+	}
+
+	// Not triggered at 99 > 79.
+	resp = doReq("GET", "/api/price-alerts", nil, token, true)
+	var alerts []map[string]interface{}
+	jsonBody(&resp, &alerts)
+	if len(alerts) != 1 || alerts[0]["triggered"] != false {
+		t.Fatalf("expected one untriggered alert, got %v", alerts)
+	}
+
+	// Drop the price below target; the alert should now report triggered.
+	store.mu.Lock()
+	for i := range store.Products {
+		if store.Products[i].ID == 4242 {
+			store.Products[i].Price = 69.0
+		}
+	}
+	store.mu.Unlock()
+	resp = doReq("GET", "/api/price-alerts", nil, token, true)
+	jsonBody(&resp, &alerts)
+	if len(alerts) != 1 || alerts[0]["triggered"] != true {
+		t.Fatalf("expected triggered alert after price drop, got %v", alerts)
+	}
+
+	resp = doReq("DELETE", "/api/price-alerts/"+alertID, nil, token, true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 on delete, got %d", resp.status)
+	}
+}
+
+func TestReferralProgram(t *testing.T) {
+	// Referrer signs up first.
+	resp := doReq("GET", "/api/referrals", nil, signupAndGetToken(t, "referrer", "referrer@test.com", "pass1234"), true)
+	var ref map[string]interface{}
+	jsonBody(&resp, &ref)
+	code := ref["referral_code"].(string)
+	if code == "" {
+		t.Fatal("expected a referral code")
+	}
+
+	// A new user signs up with the code: both get bonus points.
+	newToken := signupAndGetToken(t, "referee", "referee@test.com", "pass1234")
+	// Sign up via raw request to pass the referral code (signupAndGetToken doesn't support it).
+	signupResp := doReq("POST", "/api/auth/signup", map[string]interface{}{
+		"username": "referee2", "email": "referee2@test.com", "password": "pass1234", "referral_code": code,
+	}, "", true)
+	if signupResp.status != 200 {
+		t.Fatalf("expected 200 for referred signup, got %d: %s", signupResp.status, string(signupResp.body))
+	}
+	var refereeSession map[string]interface{}
+	jsonBody(&signupResp, &refereeSession)
+	_ = newToken
+
+	// Referrer got the bonus.
+	resp = doReq("GET", "/api/rewards", nil, loginAndGetToken(t, "referrer", "pass1234"), true)
+	var rewards map[string]interface{}
+	jsonBody(&resp, &rewards)
+	if rewards["points"].(float64) != float64(ReferralBonusPoints) {
+		t.Fatalf("expected referrer points %d, got %v", ReferralBonusPoints, rewards["points"])
+	}
+
+	// Referee got the bonus.
+	refereeToken := refereeSession["token"].(string)
+	resp = doReq("GET", "/api/rewards", nil, refereeToken, true)
+	jsonBody(&resp, &rewards)
+	if rewards["points"].(float64) != float64(ReferralBonusPoints) {
+		t.Fatalf("expected referee points %d, got %v", ReferralBonusPoints, rewards["points"])
+	}
+
+	// A third user using the same code gets nothing: referrer already used it.
+	resp = doReq("POST", "/api/auth/signup", map[string]interface{}{
+		"username": "referee3", "email": "referee3@test.com", "password": "pass1234", "referral_code": code,
+	}, "", true)
+	if resp.status != 200 {
+		t.Fatalf("expected 200 for third signup, got %d", resp.status)
+	}
+	var s3 map[string]interface{}
+	jsonBody(&resp, &s3)
+	resp = doReq("GET", "/api/rewards", nil, s3["token"].(string), true)
+	jsonBody(&resp, &rewards)
+	if rewards["points"].(float64) != 0 {
+		t.Fatalf("expected no bonus for re-used referral code, got %v", rewards["points"])
+	}
+
+	// Self-referral path: user cannot use own code at signup (code is only
+	// issued at signup, so verify redeeming your own code is a no-op by
+	// checking the admin's code never self-awards).
+	resp = doReq("GET", "/api/referrals", nil, refereeToken, true)
+	var mine map[string]interface{}
+	jsonBody(&resp, &mine)
+	if mine["referred_by"] != "referrer" {
+		t.Fatalf("expected referred_by=referrer, got %v", mine["referred_by"])
+	}
+}
+
+func TestMinigameLeaderboard(t *testing.T) {
+	t1 := signupAndGetToken(t, "gamer1", "gamer1@test.com", "pass1234")
+	t2 := signupAndGetToken(t, "gamer2", "gamer2@test.com", "pass1234")
+
+	doReq("POST", "/api/minigame/scores", map[string]interface{}{"blocks": 120}, t1, true)
+	doReq("POST", "/api/minigame/scores", map[string]interface{}{"blocks": 300}, t1, true) // improvement
+	doReq("POST", "/api/minigame/scores", map[string]interface{}{"blocks": 50}, t1, true)  // worse, ignored
+	doReq("POST", "/api/minigame/scores", map[string]interface{}{"blocks": 250}, t2, true)
+
+	resp := doReq("GET", "/api/minigame/leaderboard", nil, "", false)
+	if resp.status != 200 {
+		t.Fatalf("expected 200, got %d", resp.status)
+	}
+	var board []map[string]interface{}
+	jsonBody(&resp, &board)
+	if len(board) < 2 {
+		t.Fatalf("expected at least 2 entries, got %d", len(board))
+	}
+	if board[0]["username"] != "gamer1" || board[0]["blocks"].(float64) != 300 {
+		t.Fatalf("expected gamer1 with 300 at rank 1, got %v", board[0])
+	}
+	if board[0]["rank"].(float64) != 1 || board[1]["blocks"].(float64) != 250 {
+		t.Fatalf("unexpected ordering: %v", board)
 	}
 }

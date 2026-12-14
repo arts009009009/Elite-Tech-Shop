@@ -2,7 +2,7 @@
 import Link from "next/link";
 import { useCart } from "@/context/CartContext";
 import { useUser } from "@/context/UserContext";
-import { formatCurrency } from "@/lib/utils";
+import { useCurrency } from "@/context/CurrencyContext";
 import Navbar from "@/components/Navbar";
 import OptimizedImage from "@/components/OptimizedImage";
 import AbandonedCartBanner from "@/components/AbandonedCartBanner";
@@ -12,6 +12,7 @@ import { useEffect, useCallback } from "react";
 export default function CartPage() {
   const cartCtx = useCart();
   const userCtx = useUser();
+  const { format: fmt } = useCurrency();
 
   const handleCheckout = (e: React.MouseEvent) => {
     if (!userCtx?.user) {
@@ -76,7 +77,7 @@ export default function CartPage() {
                       )}
                       <div className="flex flex-col gap-1 flex-1 items-start">
                         <p className="font-semibold">{item.title}</p>
-                        <p className="text-sm font-bold" style={{ color: "#39FF14" }}>{formatCurrency(item.price, item.currency)}</p>
+                        <p className="text-sm font-bold" style={{ color: "#39FF14" }}>{fmt(item.price)}</p>
                         <span className="badge badge-subtle-brand" style={{ background: "rgba(179,0,255,0.12)", color: "var(--brand)", padding: "2px 8px", borderRadius: 9999, fontSize: "0.75rem", fontWeight: 600 }}>Qty: {item.quantity}</span>
                       </div>
                       <div className="flex items-center gap-2">
@@ -89,7 +90,7 @@ export default function CartPage() {
                         >+</button>
                       </div>
                       <div className="flex flex-col gap-1 items-end">
-                        <p className="font-bold">{formatCurrency(item.price * item.quantity, item.currency)}</p>
+                        <p className="font-bold">{fmt(item.price * item.quantity)}</p>
                         <button className="btn btn-xs btn-ghost-red" onClick={() => cartCtx.removeFromCart(item.id)}>Remove</button>
                       </div>
                     </div>
@@ -105,7 +106,7 @@ export default function CartPage() {
                   <button className="btn btn-xs btn-ghost-red" onClick={cartCtx.clearCart}>Clear Cart</button>
                 </div>
                 <div className="flex flex-col gap-1 items-end">
-                  <p className="text-2xl font-bold">{formatCurrency(cartCtx.cartTotal)}</p>
+                  <p className="text-2xl font-bold">{fmt(cartCtx.cartTotal)}</p>
                   <p className="text-xs opacity-50">Total</p>
                 </div>
               </div>
