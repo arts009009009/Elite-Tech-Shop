@@ -52,6 +52,11 @@ elite-shop-go
 # Rust
 /backend/rust/target/
 
+# Zig
+/backend/zig/.zig-cache/
+/backend/zig/zig-out/
+/backend/zig/zig-platform
+
 # frontend generated files
 /frontend/node_modules/
 /frontend/.next/
