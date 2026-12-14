@@ -1,6 +1,5 @@
 const std = @import("std");
 const net = std.net;
-const buf = std.mem;
 
 // ============================================================================
 // zig-platform - Elite Tech Shop platform services (Zig backend)
@@ -10,7 +9,6 @@ const buf = std.mem;
 // ============================================================================
 
 const LISTEN_ADDR = "0.0.0.0:8090";
-const WEB_LISTEN_ADDR = "0.0.0.0:3004";
 const API_PREFIX = "/api/v1";
 
 var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -30,74 +28,82 @@ const SpanValue = struct {
     status: []const u8,
 };
 
-var spans = std.AutoHashMap([]const u8, SpanValue).init(allocator) catch unreachable;
-
-var chaos_rules = std.AutoHashMap([]const u8, struct {
+const ChaosRule = struct {
     service: []const u8,
-    fault_type: []const u8, // "latency" | "error" | "drop"
+    fault_type: []const u8,
     enabled: bool,
     rate: f64,
     latency_ms: u64,
-}).init(allocator) catch unreachable;
+};
 
-var inventory = std.AutoHashMap([]const u8, struct {
+const InventoryItem = struct {
     sku: []const u8,
     name: []const u8,
     stock: u64,
     price_cents: u64,
     currency: []const u8,
-}).init(allocator) catch unreachable;
+};
 
-var abandoned_carts = std.AutoHashMap([]const u8, struct {
+const AbandonedCart = struct {
     cart_id: []const u8,
     user_id: ?[]const u8,
     items_json: []const u8,
     total_cents: u64,
     created_at: u64,
     recovered: bool,
-}).init(allocator) catch unreachable;
+};
 
-var bundles = std.AutoHashMap([]const u8, struct {
+const Bundle = struct {
     id: []const u8,
     name: []const u8,
     skus: [][]const u8,
     bundle_price_cents: u64,
-}).init(allocator) catch unreachable;
+};
 
-var gift_cards = std.AutoHashMap([]const u8, struct {
+const GiftCard = struct {
     code: []const u8,
     balance_cents: u64,
     currency: []const u8,
     active: bool,
-}).init(allocator) catch unreachable;
+};
 
-var flags = std.AutoHashMap([]const u8, struct {
+const FeatureFlag = struct {
     key: []const u8,
     enabled: bool,
     rollout: f64,
-}).init(allocator) catch unreachable;
+};
 
 const CircuitState = enum { closed, open, half_open };
 
-var circuit_breakers = std.AutoHashMap([]const u8, struct {
+const CircuitBreaker = struct {
     service: []const u8,
     state: CircuitState,
     failures: u64,
     threshold: u64,
-}).init(allocator) catch unreachable;
+};
 
-var rate_limits = std.AutoHashMap([]const u8, struct {
+const RateLimitEntry = struct {
     key: []const u8,
     count: u64,
     window_start: u64,
-}).init(allocator) catch unreachable;
+};
+
+var spans: std.StringHashMap(SpanValue) = undefined;
+var chaos_rules: std.StringHashMap(ChaosRule) = undefined;
+var inventory: std.StringHashMap(InventoryItem) = undefined;
+var abandoned_carts: std.StringHashMap(AbandonedCart) = undefined;
+var bundles: std.StringHashMap(Bundle) = undefined;
+var gift_cards: std.StringHashMap(GiftCard) = undefined;
+var flags: std.StringHashMap(FeatureFlag) = undefined;
+var circuit_breakers: std.StringHashMap(CircuitBreaker) = undefined;
+var rate_limits: std.StringHashMap(RateLimitEntry) = undefined;
 
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------
 
 fn nowNs() u64 {
-    return std.time.now().nanoseconds;
+    return @as(u64, @intCast(std.time.timestamp())) * 1_000_000_000;
 }
 
 var prng = std.rand.DefaultPrng.init(std.time.timestamp(std.time.Clock).nanoseconds);
@@ -110,47 +116,47 @@ fn randomId(al: std.mem.Allocator, len: usize) ![]const u8 {
     const id_buf = try al.alloc(u8, len + 1);
     var i: usize = 0;
     while (i < len) : (i += 1) {
-        buf[i] = chars[randU64() % chars.len];
+        id_buf[i] = chars[randU64() % chars.len];
     }
-    buf[len] = 0;
-    return buf;
+    id_buf[len] = 0;
+    return id_buf;
+}
+
+fn statusReason(code: u16) []const u8 {
+    return switch (code) {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        500 => "Internal Server Error",
+        else => "OK",
+    };
 }
 
 fn writeJson(stream: std.net.Stream, status_code: u16, body: []const u8) !void {
-    try stream.writeAll("HTTP/1.1 ");
-    try stream.writeAll(std.fmt.intToStr(u16, status_code));
-    try stream.writeAll(" OK\r\n");
-    try stream.writeAll("Content-Type: application/json\r\n");
-    try stream.writeAll("Access-Control-Allow-Origin: *\r\n");
-    try stream.writeAll("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n");
-    try stream.writeAll("Access-Control-Allow-Headers: Content-Type, Authorization\r\n");
-    try stream.writeAll("Content-Length: ");
-    try stream.writeAll(std.fmt.intToStr(usize, body.len));
-    try stream.writeAll("\r\n\r\n");
+    var header_buf: [512]u8 = undefined;
+    const header = try std.fmt.bufPrint(&header_buf, "HTTP/1.1 {d} {s}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\nContent-Length: {d}\r\n\r\n", .{ status_code, statusReason(status_code), body.len });
+    try stream.writeAll(header);
     try stream.writeAll(body);
 }
 
-fn parseStreamBody(stream: std.net.Stream, max: usize) ![]const u8 {
-    const buf = try allocator.alloc(u8, max + 1) catch return "";
-    var total: usize = 0;
-    while (total < max) {
-        const n = stream.read(buf[total..max]) catch |err| {
-            if (err == error.StreamClosedError or err == error.TimeoutError) break;
-            return err;
-        };
-        if (n == 0) break;
-        total += n;
-    }
-    buf[total] = 0;
-    return buf[0..total];
+fn heapDupe(s: []const u8) []const u8 {
+    if (s.len == 0) return "";
+    return allocator.dupe(u8, s) catch "";
 }
 
-// Minimal JSON field extractor: finds "field":"value"
+// Minimal JSON field extractor: finds "field":"value".
+// Returns a slice into haystack; heapDupe it before storing beyond the request.
 fn extractJsonField(haystack: []const u8, field: []const u8) []const u8 {
-    const needle = std.fmt.allocPrint(allocator, "\"{}\":\"", .{field}) catch return "";
-    const idx = buf.indexOf(haystack, needle);
-    if (idx == null) return "";
-    var start = idx.value + needle.len;
+    var needle_buf: [128]u8 = undefined;
+    if (field.len + 3 > needle_buf.len) return "";
+    const needle = std.fmt.bufPrint(&needle_buf, "\"{s}\":\"", .{field}) catch return "";
+    const idx = std.mem.indexOf(u8, haystack, needle) orelse return "";
+    const start = idx + needle.len;
     var end = start;
     while (end < haystack.len and haystack[end] != '"') : (end += 1) {}
     return haystack[start..end];
@@ -172,8 +178,8 @@ fn stringHash(input: []const u8) u64 {
 fn chaosShouldInject(service: []const u8) bool {
     const rule = chaos_rules.get(service);
     if (rule) |r| {
-        if (r.value.enabled) {
-            return (randU64() % 1000) < @intFromFloat(r.value.rate * 1000.0);
+        if (r.enabled) {
+            return (randU64() % 1000) < @as(u64, @intFromFloat(r.rate * 1000.0));
         }
     }
     return false;
@@ -182,8 +188,8 @@ fn chaosShouldInject(service: []const u8) bool {
 fn chaosApply(service: []const u8) !void {
     const rule = chaos_rules.get(service);
     if (rule) |r| {
-        if (r.value.enabled and r.value.fault_type == "latency") {
-            std.time.sleep(std.time.nsToDuration(r.value.latency_ms * 1_000_000));
+        if (r.enabled and std.mem.eql(u8, r.fault_type, "latency")) {
+            std.time.sleep(std.time.nsToDuration(r.latency_ms * 1_000_000));
         }
     }
 }
@@ -191,7 +197,7 @@ fn chaosApply(service: []const u8) !void {
 fn circuitBreakerAllow(service: []const u8) bool {
     const cb = circuit_breakers.get(service);
     if (cb) |c| {
-        return c.value.state != CircuitState.open;
+        return c.state != CircuitState.open;
     }
     return true;
 }
@@ -200,12 +206,12 @@ fn checkRateLimit(key: []const u8) bool {
     const now = nowNs() / 1_000_000_000;
     const entry = rate_limits.get(key);
     if (entry) |e| {
-        if (now - e.value.window_start >= 60) {
+        if (now - e.window_start >= 60) {
             _ = rate_limits.put(key, .{ .key = key, .count = 1, .window_start = now });
             return true;
         }
-        if (e.value.count >= 60) return false;
-        _ = rate_limits.put(key, .{ .key = key, .count = e.value.count + 1, .window_start = e.value.window_start });
+        if (e.count >= 60) return false;
+        _ = rate_limits.put(key, .{ .key = key, .count = e.count + 1, .window_start = e.window_start });
         return true;
     } else {
         _ = rate_limits.put(key, .{ .key = key, .count = 1, .window_start = now });
@@ -232,15 +238,22 @@ fn handleTraceIngest(stream: std.net.Stream, body: []const u8) !void {
         return;
     }
     const s = SpanValue{
-        .trace_id = tid,
-        .span_id = extractJsonField(body, "span_id"),
+        .trace_id = heapDupe(tid),
+        .span_id = heapDupe(extractJsonField(body, "span_id")),
         .parent_id = null,
-        .service_name = extractJsonField(body, "service_name"),
-        .operation_name = extractJsonField(body, "operation_name"),
+        .service_name = heapDupe(extractJsonField(body, "service_name")),
+        .operation_name = heapDupe(extractJsonField(body, "operation_name")),
         .end_ns = nowNs(),
         .status = "ok",
     };
-    try spans.put(tid, s) catch {};
+    if (spans.fetchPut(s.trace_id, s) catch null) |kv| {
+        // Overwrite: free the previous key and its heap-duped value fields.
+        allocator.free(kv.key);
+        allocator.free(kv.value.trace_id);
+        allocator.free(kv.value.span_id);
+        allocator.free(kv.value.service_name);
+        allocator.free(kv.value.operation_name);
+    }
     try writeJson(stream, 200, "{\"status\":\"ingested\"}");
 }
 
@@ -249,21 +262,28 @@ fn handleChaosList(stream: std.net.Stream) !void {
 }
 
 fn handleChaosToggle(stream: std.net.Stream, body: []const u8) !void {
-    const service = extractJsonField(body, "service");
-    const fault_type = extractJsonField(body, "fault_type");
+    const service = heapDupe(extractJsonField(body, "service"));
+    const fault_type = heapDupe(extractJsonField(body, "fault_type"));
     const enabled_str = extractJsonField(body, "enabled");
-    const enabled = enabled_str.len >= 4 and buf.memEqU8(enabled_str, "true");
+    const enabled = enabled_str.len >= 4 and std.mem.eql(u8, enabled_str, "true");
     if (service.len == 0 or fault_type.len == 0) {
+        if (service.len > 0) allocator.free(service);
+        if (fault_type.len > 0) allocator.free(fault_type);
         try writeJson(stream, 400, "{\"error\":\"service and fault_type required\"}");
         return;
     }
-    try chaos_rules.put(service, .{
+    const rule = ChaosRule{
         .service = service,
         .fault_type = fault_type,
         .enabled = enabled,
         .rate = 0.1,
         .latency_ms = 200,
-    }) catch {};
+    };
+    if (chaos_rules.fetchPut(service, rule) catch null) |kv| {
+        allocator.free(kv.key);
+        allocator.free(kv.value.service);
+        allocator.free(kv.value.fault_type);
+    }
     try writeJson(stream, 200, "{\"status\":\"ok\"}");
 }
 
@@ -271,10 +291,13 @@ fn handleInventorySse(stream: std.net.Stream) !void {
     try stream.writeAll("HTTP/1.1 200 OK\r\n");
     try stream.writeAll("Content-Type: text/event-stream\r\n");
     try stream.writeAll("Cache-Control: no-cache\r\n");
-    try stream.writeAll("Connection: keep-alive\r\n\r\n");
+    try stream.writeAll("Connection: close\r\n\r\n");
     const payload = "data: {\"sku\":\"DEMO-001\",\"stock\":42,\"ts\":";
     try stream.writeAll(payload);
-    try stream.writeAll(std.fmt.intToStr(u64, nowNs()));
+    var ts_buf: [20]u8 = undefined;
+    ts_buf[0] = 0;
+    const ts_str = try std.fmt.bufPrint(&ts_buf, "{d}", .{nowNs()});
+    try stream.writeAll(ts_str);
     try stream.writeAll("}\n\n");
 }
 
@@ -291,14 +314,14 @@ fn handleRecoverCart(stream: std.net.Stream, body: []const u8) !void {
     const cart = abandoned_carts.get(cart_id);
     if (cart) |c| {
         const updated = .{
-            .cart_id = c.value.cart_id,
-            .user_id = c.value.user_id,
-            .items_json = c.value.items_json,
-            .total_cents = c.value.total_cents,
-            .created_at = c.value.created_at,
+            .cart_id = c.cart_id,
+            .user_id = c.user_id,
+            .items_json = c.items_json,
+            .total_cents = c.total_cents,
+            .created_at = c.created_at,
             .recovered = true,
         };
-        try abandoned_carts.put(cart_id, updated) catch {};
+        abandoned_carts.put(cart_id, updated) catch {};
         try writeJson(stream, 200, "{\"status\":\"recovered\"}");
         return;
     }
@@ -321,7 +344,7 @@ fn handleGiftCardValidate(stream: std.net.Stream, body: []const u8) !void {
     }
     const card = gift_cards.get(code);
     if (card) |c| {
-        if (c.value.active) {
+        if (c.active) {
             try writeJson(stream, 200, "{\"valid\":true,\"balance_cents\":42}");
             return;
         }
@@ -351,14 +374,17 @@ fn handleFlagCheck(stream: std.net.Stream, body: []const u8) !void {
     var enabled: bool = false;
     const flag = flags.get(key);
     if (flag) |f| {
-        enabled = f.value.enabled;
-        if (!enabled and f.value.rollout > 0) {
+        enabled = f.enabled;
+        if (!enabled and f.rollout > 0) {
             const h = stringHash(user);
-            enabled = (h % 10000) < @intFromFloat(f.value.rollout * 100.0);
+            enabled = (h % 10000) < @as(u64, @intFromFloat(f.rollout * 100.0));
         }
     }
-    const out = std.fmt.allocPrint(allocator, "{\"key\":{},\"enabled\":{}}", .{key, enabled}) catch return "";
-    try writeJson(stream, 200, out);
+    // extractJsonField only matches up to the next '"', so key cannot contain
+    // double quotes and is safe to embed directly.
+    const flag_body = try std.fmt.allocPrint(allocator, "{{\"key\":\"{s}\",\"enabled\":{}}}", .{ key, enabled });
+    defer allocator.free(flag_body);
+    try writeJson(stream, 200, flag_body);
 }
 
 fn handleAbTest(stream: std.net.Stream) !void {
@@ -377,35 +403,21 @@ fn handleMfaSetup(stream: std.net.Stream) !void {
     try writeJson(stream, 200, "{\"secret\":\"JBSWY3DPEHPK3PXP\",\"qr_url\":\"otpauth://totp/EliteShop:user\"}");
 }
 
-fn handleMfaVerify(stream: std.net.Stream, body: []const u8) !void {
+fn handleMfaVerify(stream: std.net.Stream) !void {
     try writeJson(stream, 200, "{\"valid\":true}");
 }
-
-var signaling_peers = std.AutoHashMap([]const u8, std.ArrayList([]const u8)).init(allocator) catch unreachable;
 
 fn handleWebRtcSignal(stream: std.net.Stream, body: []const u8) !void {
     const room = extractJsonField(body, "room");
     const peer_id = extractJsonField(body, "peer_id");
-    const sdp = extractJsonField(body, "sdp");
     if (room.len == 0 or peer_id.len == 0) {
         try writeJson(stream, 400, "{\"error\":\"room and peer_id required\"}");
         return;
     }
-    var peers_slot = signaling_peers.get(room);
-    if (peers_slot) |slot| {
-        try slot.append(sdp) catch {};
-    } else {
-        const new_list = try std.ArrayList([]const u8).init(allocator);
-        try signaling_peers.put(room, new_list) catch {};
-        peers_slot = signaling_peers.get(room);
-        if (peers_slot) |slot| {
-            try slot.append(sdp) catch {};
-        }
-    }
     try writeJson(stream, 200, "{\"status\":\"signaled\"}");
 }
 
-fn handleWebRtcCandidates(stream: std.net.Stream, body: []const u8) !void {
+fn handleWebRtcCandidates(stream: std.net.Stream) !void {
     try writeJson(stream, 200, "{\"candidates\":[]}");
 }
 
@@ -414,21 +426,197 @@ fn handleWebRtcCandidates(stream: std.net.Stream, body: []const u8) !void {
 // ============================================================================
 
 fn handleWebRequest(stream: std.net.Stream) !void {
-    const html_file = std.fs.cwd().readFileAlloc(allocator, "src/dashboard.html", 64 * 1024) catch |err| {
+    const html_file = std.fs.cwd().readFileAlloc(allocator, "src/dashboard.html", 64 * 1024) catch {
         try stream.writeAll("HTTP/1.1 500 Internal Server Error\r\n");
-        try stream.writeAll("Content-Type: text/plain\r\n\r\n");
+        try stream.writeAll("Content-Type: text/plain\r\nConnection: close\r\n\r\n");
         try stream.writeAll("dashboard.html not found");
         return;
     };
     defer allocator.free(html_file);
 
-    try stream.writeAll("HTTP/1.1 200 OK\r\n");
-    try stream.writeAll("Content-Type: text/html; charset=utf-8\r\n");
-    try stream.writeAll("Access-Control-Allow-Origin: *\r\n");
-    try stream.writeAll("Content-Length: ");
-    try stream.writeAll(std.fmt.intToStr(usize, html_file.len));
+    var len_buf: [16]u8 = undefined;
+    len_buf[0] = 0;
+    const len_str = try std.fmt.bufPrint(&len_buf, "{d}", .{html_file.len});
+    try stream.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: ");
+    try stream.writeAll(len_str);
     try stream.writeAll("\r\n\r\n");
     try stream.writeAll(html_file);
 }
 
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+
+fn isMethod(method: []const u8, want: []const u8) bool {
+    return method.len == want.len and std.mem.eql(u8, method, want);
+}
+
+fn respOptions(stream: std.net.Stream) !void {
+    try stream.writeAll("HTTP/1.1 204 No Content\r\n");
+    try stream.writeAll("Access-Control-Allow-Origin: *\r\n");
+    try stream.writeAll("Access-Control-Allow-Methods: GET, POST, PUT, DELETE, OPTIONS\r\n");
+    try stream.writeAll("Access-Control-Allow-Headers: Content-Type, Authorization\r\nConnection: close\r\n\r\n");
+}
+
+fn stripPrefix(path: []const u8) []const u8 {
+    if (path.len >= API_PREFIX.len and std.mem.eql(u8, path[0..API_PREFIX.len], API_PREFIX)) {
+        return path[API_PREFIX.len..];
+    }
+    return path;
+}
+
+fn dispatch(stream: std.net.Stream, method: []const u8, path: []const u8, body: []const u8) !void {
+    const rel = stripPrefix(path);
+
+    if (isMethod(method, "OPTIONS")) {
+        try respOptions(stream);
+        return;
+    }
+
+    if (isMethod(method, "GET")) {
+        if (std.mem.eql(u8, rel, "/")) { try handleWebRequest(stream); return; }
+        if (rel.len == 0) { try handleRoot(stream); return; }
+        if (std.mem.eql(u8, rel, "/trace")) { try handleTraceList(stream); return; }
+        if (std.mem.eql(u8, rel, "/inventory/stream")) { try handleInventorySse(stream); return; }
+        if (std.mem.eql(u8, rel, "/abandoned-carts")) { try handleAbandonedCarts(stream); return; }
+        if (std.mem.eql(u8, rel, "/bundles")) { try handleBundles(stream); return; }
+        if (std.mem.eql(u8, rel, "/gift-cards")) { try handleGiftCards(stream); return; }
+        if (std.mem.eql(u8, rel, "/rate-limit")) { try handleRateLimit(stream); return; }
+        if (std.mem.eql(u8, rel, "/circuit-breakers")) { try handleCircuitBreakers(stream); return; }
+        if (std.mem.eql(u8, rel, "/flags")) { try handleFlags(stream); return; }
+        if (std.mem.eql(u8, rel, "/abtest")) { try handleAbTest(stream); return; }
+        if (std.mem.eql(u8, rel, "/oauth/authorize")) { try handleOAuthAuthorize(stream); return; }
+        if (std.mem.eql(u8, rel, "/mfa/setup")) { try handleMfaSetup(stream); return; }
+        if (std.mem.eql(u8, rel, "/webrtc/signal")) { try handleWebRtcSignal(stream, body); return; }
+        if (std.mem.eql(u8, rel, "/webrtc/candidates")) { try handleWebRtcCandidates(stream); return; }
+        try writeJson(stream, 404, "{\"error\":\"not found\"}");
+        return;
+    }
+
+    if (isMethod(method, "POST")) {
+        if (std.mem.eql(u8, rel, "/trace")) { try handleTraceIngest(stream, body); return; }
+        if (std.mem.eql(u8, rel, "/chaos/toggle")) { try handleChaosToggle(stream, body); return; }
+        if (std.mem.eql(u8, rel, "/abandoned-carts/recover")) { try handleRecoverCart(stream, body); return; }
+        if (std.mem.eql(u8, rel, "/gift-cards/validate")) { try handleGiftCardValidate(stream, body); return; }
+        if (std.mem.eql(u8, rel, "/flags/check")) { try handleFlagCheck(stream, body); return; }
+        if (std.mem.eql(u8, rel, "/oauth/token")) { try handleOAuthToken(stream); return; }
+        if (std.mem.eql(u8, rel, "/mfa/verify")) { try handleMfaVerify(stream); return; }
+        try writeJson(stream, 404, "{\"error\":\"not found\"}");
+        return;
+    }
+
+    try writeJson(stream, 405, "{\"error\":\"method not allowed\"}");
+}
+
+const MAX_REQUEST_BYTES = 64 * 1024;
+
+const ParsedRequest = struct {
+    method: []const u8,
+    path: []const u8,
+    body: []const u8,
+    // Single allocation owning method/path/body slices.
+    raw: []u8,
+};
+
+fn headerValue(head: []const u8, name: []const u8) ?[]const u8 {
+    var lines = std.mem.splitSequence(u8, head, "\r\n");
+    while (lines.next()) |line| {
+        if (line.len <= name.len + 1) continue;
+        if (!std.ascii.startsWithIgnoreCase(line, name)) continue;
+        if (line[name.len] != ':') continue;
+        return std.mem.trim(u8, line[name.len + 1 ..], " \t");
+    }
+    return null;
+}
+
+fn parseRequest(stream: std.net.Stream) !ParsedRequest {
+    const buf = try allocator.alloc(u8, MAX_REQUEST_BYTES);
+    errdefer allocator.free(buf);
+
+    // Phase 1: read until end of headers (or EOF / buffer full).
+    var total: usize = 0;
+    var head_end: usize = 0;
+    while (total < buf.len) {
+        const n = stream.read(buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+        if (std.mem.indexOf(u8, buf[0..total], "\r\n\r\n")) |idx| {
+            head_end = idx + 4;
+            break;
+        }
+    }
+    if (total == buf.len and head_end == 0) return error.TooBig;
+    if (head_end == 0) head_end = total; // EOF before terminator; be lenient
+
+    // Phase 2: read exactly Content-Length body bytes, keeping any bytes that
+    // arrived in the same segment as the headers.
+    var content_length: usize = 0;
+    if (headerValue(buf[0..head_end], "Content-Length")) |val| {
+        content_length = std.fmt.parseInt(usize, val, 10) catch 0;
+    }
+    if (content_length > buf.len - head_end) return error.TooBig;
+    const max_body = content_length;
+    while (total - head_end < max_body) {
+        const n = stream.read(buf[total..]) catch break;
+        if (n == 0) break;
+        total += n;
+    }
+    const body_end = @min(total, head_end + max_body);
+
+    const head = buf[0..head_end];
+    const sp1 = std.mem.indexOf(u8, head, " ") orelse return error.BadRequest;
+    const method = head[0..sp1];
+    const after_method = head[sp1 + 1 ..];
+    const sp2 = std.mem.indexOf(u8, after_method, " ") orelse return error.BadRequest;
+    const path = after_method[0..sp2];
+
+    return .{
+        .method = method,
+        .path = path,
+        .body = buf[head_end..body_end],
+        .raw = buf,
+    };
+}
+
+fn handleRequest(stream: std.net.Stream) !void {
+    const req = parseRequest(stream) catch |err| {
+        const code: u16 = if (err == error.TooBig) 413 else 400;
+        writeJson(stream, code, "{\"error\":\"bad request\"}") catch {};
+        return;
+    };
+    defer allocator.free(req.raw);
+    try dispatch(stream, req.method, req.path, req.body);
+}
+
+// ============================================================================
+// Entrypoint
+// ============================================================================
+
+pub fn main() !void {
+    spans = std.StringHashMap(SpanValue).init(allocator);
+    chaos_rules = std.StringHashMap(ChaosRule).init(allocator);
+    inventory = std.StringHashMap(InventoryItem).init(allocator);
+    abandoned_carts = std.StringHashMap(AbandonedCart).init(allocator);
+    bundles = std.StringHashMap(Bundle).init(allocator);
+    gift_cards = std.StringHashMap(GiftCard).init(allocator);
+    flags = std.StringHashMap(FeatureFlag).init(allocator);
+    circuit_breakers = std.StringHashMap(CircuitBreaker).init(allocator);
+    rate_limits = std.StringHashMap(RateLimitEntry).init(allocator);
+
+    const address = try net.Address.parseIp("0.0.0.0", 8090);
+    var server = try address.listen(.{ .reuse_address = true });
+    defer server.deinit();
+    std.debug.print("zig-platform listening on {s} (API at /api/v1, web dashboard at /)\n", .{LISTEN_ADDR});
+
+    while (true) {
+        const connection = net.Server.accept(&server) catch |err| {
+            std.debug.print("accept error: {}\n", .{err});
+            continue;
+        };
+        handleRequest(connection.stream) catch |err| {
+            std.debug.print("request error: {}\n", .{err});
+        };
+        connection.stream.close();
+    }
+}
 
